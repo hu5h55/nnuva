@@ -1,4 +1,35 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # src/nnuva_report/engine.py
+"""
+NNUVA Report SQLite ETL Pipeline and Metrics Aggregator.
+
+Purpose:
+  Dynamically load the sibling nnuva core module, incrementally synchronize
+  ~/.nnuva/ffprobe_cache.json into ~/.nnuva/nnuva.db, prune deleted media
+  files, record daily historical library snapshots, and emit the structured
+  metrics dictionary consumed by generator.generate_html().
+
+Architecture & Data Flow:
+  ~/.nnuva/ffprobe_cache.json -> load_nnuva_module() (for CACHE_VERSION and
+  parse_ffprobe_data) -> init_db() -> incremental UPSERT/DELETE in SQLite
+  files table -> daily snapshot UPSERT in SQLite history table -> return
+  metrics dict (metadata + 90-day history_log + minified_files + snapshot).
+
+External Dependencies & Touchpoints:
+  - Python standard library only (sys, json, copy, sqlite3, pathlib, datetime,
+    importlib).
+  - Dynamically loads nnuva.py (or installed nnuva binary) from repo root,
+    sys_mgr.target_dir, or current working directory.
+  - Reads ~/.nnuva/ffprobe_cache.json and verifies media path existence on disk.
+  - Creates and updates ~/.nnuva/nnuva.db (tables: files, history).
+
+Security & Trust Boundaries:
+  - Executes local nnuva source via SourceFileLoader from trusted monorepo,
+    user bin, or working directory candidate paths.
+  - Uses parameterized SQLite queries throughout to prevent SQL injection
+    from arbitrary media filenames.
+  - Performs zero network access and spawns no subprocesses.
+"""
 import sys
 import json
 import copy
@@ -10,6 +41,33 @@ import importlib.util
 from .system import Color
 
 def load_nnuva_module(sys_mgr):
+    """
+    Input:
+      - Parameters:
+          * sys_mgr (SystemManager): Host context providing target_dir for
+            locating an installed nnuva executable.
+      - External Sources:
+          * Filesystem probe across 5 candidate paths in priority order:
+            repo_root/nnuva.py, repo_root/nnuva, sys_mgr.target_dir/nnuva,
+            cwd/nnuva, cwd/nnuva.py.
+          * Global sys.modules registry (registers loaded module as 'nnuva').
+
+    Objective:
+      Locate and dynamically import the nnuva core module so gather_metrics()
+      can reuse the exact CACHE_VERSION prefix and parse_ffprobe_data() NQI
+      scoring logic without duplicating parser rules. Skip unreadable or
+      broken candidates and return None if no candidate loads cleanly.
+
+    Output:
+      - Return (types.ModuleType | None): Loaded nnuva module object on
+        success, or None if no valid candidate could be imported.
+      - Side Effects:
+          * Executes top-level module code of the matched nnuva script.
+          * Inserts the loaded module into sys.modules['nnuva'].
+
+    Example Output:
+      <module 'nnuva' from '/mnt/shin6/git/nnuva/nnuva.py'>
+    """
     repo_root = Path(__file__).resolve().parent.parent.parent
     candidates = [
         repo_root / 'nnuva.py',
@@ -28,10 +86,33 @@ def load_nnuva_module(sys_mgr):
                 loader.exec_module(nnuva)
                 return nnuva
             except Exception:
+                # Fail-open across candidate list: if one nnuva copy fails to import, continue probing remaining fallback paths.
                 continue
     return None
 
 def init_db(db_path):
+    """
+    Input:
+      - Parameters:
+          * db_path (Path | str): Filesystem path to the SQLite database file
+            (typically ~/.nnuva/nnuva.db).
+      - External Sources:
+          * Local SQLite database file at db_path (created if absent).
+
+    Objective:
+      Open a SQLite connection configured with sqlite3.Row dict-like access
+      and idempotently create the files (per-media parsed telemetry) and
+      history (daily JSON snapshot log) tables if they do not already exist.
+
+    Output:
+      - Return (sqlite3.Connection): Open, schema-initialized SQLite
+        connection with row_factory set to sqlite3.Row.
+      - Side Effects:
+          * Creates db_path on disk if missing and commits DDL schema tables.
+
+    Example Output:
+      <sqlite3.Connection object at 0x7f0000000000>
+    """
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     c = conn.cursor()
@@ -49,6 +130,55 @@ def init_db(db_path):
     return conn
 
 def gather_metrics(sys_mgr):
+    """
+    Input:
+      - Parameters:
+          * sys_mgr (SystemManager): Host context providing db_dir (~/.nnuva),
+            target_dir, and formatted CLI brand prefix.
+      - External Sources:
+          * Loaded nnuva core module via load_nnuva_module(sys_mgr).
+          * JSON cache file at ~/.nnuva/ffprobe_cache.json and its stat().
+          * SQLite database at ~/.nnuva/nnuva.db and its stat().
+          * Live filesystem Path.exists() and stat() checks on cached media
+            file paths to detect deletions and compute added_gb deltas.
+          * System wall-clock date via datetime.now().
+
+    Objective:
+      Run the incremental SQLite ETL pipeline from ffprobe_cache.json into
+      nnuva.db and compile all dashboard metrics. Re-parse only new or
+      size/mtime-modified media entries whose files still exist on disk,
+      delete stale rows for files missing on disk, compute NQI quality tier
+      aggregates (optimal=4+5, transcode=6+7, upgrade=1+2) and library
+      add/remove deltas, persist today's snapshot into the history table,
+      retrieve the trailing 90 days (synthesizing a prior-day baseline point
+      when only 1 day exists so trend charts render), and export all minified
+      file records. Return None if the nnuva engine or cache file is missing
+      or unreadable.
+
+    Output:
+      - Return (dict | None): Metrics bundle with keys 'nnuva_cache_version',
+        'cache_size_mb', 'cache_mtime', 'hist_entries', 'hist_size_kb',
+        'hist_mtime', 'history_log', 'minified_files', and 'current_snapshot',
+        or None on fatal precondition failure.
+      - Side Effects:
+          * Writes live progress percentage updates to stdout.
+          * Inserts/updates/deletes rows in ~/.nnuva/nnuva.db (files and
+            history tables).
+
+    Example Output:
+      {
+          "nnuva_cache_version": 2,
+          "cache_size_mb": 14.25,
+          "cache_mtime": "2026-12-19 03:30",
+          "hist_entries": 12,
+          "hist_size_kb": 3890.5,
+          "hist_mtime": "2026-12-19 03:45:00",
+          "history_log": [{"date": "2026-12-19", "total_files": 420, "total_gb": 3180, ...}],
+          "minified_files": [{"dir": "/mnt/media", "file": "Movie.mkv", "NQI": "5", ...}],
+          "current_snapshot": {"date": "2026-12-19", "total_files": 420, "total_gb": 3180, ...}
+      }
+    """
+    # Step 1: Load nnuva core parser and verify local cache precondition
     nnuva = load_nnuva_module(sys_mgr)
     if not nnuva:
         print(f"{sys_mgr.brand} {Color.RED}Error: 'nnuva' core engine missing.{Color.RESET}")
@@ -61,6 +191,7 @@ def gather_metrics(sys_mgr):
         print(f"{sys_mgr.brand} {Color.RED}Error: Cache not found. Run a scan first.{Color.RESET}")
         return None
 
+    # Step 2: Read ffprobe JSON cache and capture file size/mtime metadata
     # 1. Read JSON Cache
     try:
         cache_stat = cache_file.stat()
@@ -69,9 +200,11 @@ def gather_metrics(sys_mgr):
         with open(cache_file, 'r', encoding='utf-8') as f:
             cache_data = json.load(f)
     except Exception as e:
+        # Fail-closed on corrupt/unreadable JSON cache: abort ETL cleanly instead of writing empty metrics to SQLite.
         print(f"{sys_mgr.brand} Error reading cache: {e}")
         return None
 
+    # Step 3: Incrementally parse new/changed cache entries and sync to SQLite
     # 2. Sync to SQLite
     conn = init_db(db_path)
     c = conn.cursor()
@@ -132,10 +265,12 @@ def gather_metrics(sys_mgr):
                 ))
                 if is_new: added_paths.append(full_path_str)
         except Exception:
+            # Fail-open per cache entry: skip malformed keys or unreadable paths so one bad record does not stall the full library sync.
             continue
 
     sys.stdout.write('\n')
 
+    # Step 4: Commit batched UPSERTs and prune deleted files from SQLite
     # Commit Inserts & Deletions
     if to_insert:
         c.executemany('''REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', to_insert)
@@ -145,6 +280,7 @@ def gather_metrics(sys_mgr):
         c.executemany("DELETE FROM files WHERE file_path = ?", [(p,) for p in removed_paths])
     conn.commit()
 
+    # Step 5: Compute SQLite NQI summary aggregates, deltas, and 90-day history log
     # 3. Fast SQL Queries for the Dashboard
     c.execute("SELECT COUNT(*), SUM(size_bytes) FROM files")
     total_files, total_bytes = c.fetchone()
@@ -191,7 +327,8 @@ def gather_metrics(sys_mgr):
         curr_date = datetime.strptime(fake_entry['date'], '%Y-%m-%d')
         fake_entry['date'] = (curr_date - timedelta(days=1)).strftime('%Y-%m-%d')
         history_log.insert(0, fake_entry)
-        
+
+    # Step 6: Export minified file rows, close SQLite, and return metrics payload
     db_stat = db_path.stat()
     db_size_kb = round(db_stat.st_size / 1024, 2)
     db_mtime = datetime.fromtimestamp(db_stat.st_mtime).strftime('%Y-%m-%d %H:%M:%S')

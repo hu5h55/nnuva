@@ -1,9 +1,31 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # src/nnuva_report/__init__.py
+"""
+NNUVA Report Package Metadata and Release Changelog Registry.
+
+Purpose:
+  Expose the canonical application name (APP_NAME), synchronized semantic
+  version string (VERSION), and append-only UI changelog entries
+  (CHANGELOG_LINES) embedded into the generated nnuva-report HTML dashboard.
+
+Architecture & Data Flow:
+  Imported by cli.py, system.py, and generator.py as the single source of
+  package identity and release history within the nnuva-report subpackage.
+
+External Dependencies & Touchpoints:
+  - None (pure static constants module; zero external dependencies).
+
+Security & Trust Boundaries:
+  - Static metadata only; performs no filesystem, network, or subprocess I/O.
+  - CHANGELOG_LINES is append-only (prepend newest entry) so prior release
+    history remains immutable.
+"""
 
 APP_NAME = "nnuva-report"
-VERSION = "6.0.4"
+VERSION = "6.1.0"
 
 CHANGELOG_LINES = [
+    "v6.1.0 (2026-12-19) - DOCS/AUDIT: Upgraded nnuva CLI and nnuva-report package to nclear VISIBILITY audit-grade documentation contracts (Input/Objective/Output/Example Output, numbered walkthrough steps, justified exception handlers, pinned GPL-3.0-only SPDX headers) with zero behavioral changes.",
     "v6.0.4 (2026-10-23) - UI/UX: Replaced floating action button with an integrated circular kebab menu button in the footer next to the theme toggle pill.",
     "v6.0.3 (2026-10-23) - UI/UX: Standalone floating hex button with modern circular halo glow, dedicated system health modal, unified header & sticky search bar alignment, and streamlined single-line footer.",
     "v6.0.2 (2026-10-23) - FIX: Bundled web dashboard template into repository, robust 1-liner auto-update with branch reset, and fallback full-archive tarball downloads.",

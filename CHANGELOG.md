@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [6.1.0] - 2026-12-19
+
+### Changed
+- **Audit-Grade `nclear` (VISIBILITY) Documentation**: Upgraded all 6 active Python modules (`nnuva.py` and `src/nnuva_report/{__init__,cli,system,generator,engine}.py`) to full `nclear` plain-text contracts:
+  - Added explicit Module Header Contracts (Purpose, Architecture & Data Flow, External Dependencies & Touchpoints, Security & Trust Boundaries, Exit Codes) and pinned `# SPDX-License-Identifier: GPL-3.0-only` headers.
+  - Added strict `Input` (`Parameters` + `External Sources`) → `Objective` → `Output` (`Return` + `Side Effects`) → `Example Output` docstrings across all top-level functions and public class methods, plus docstrings on all classes and inner helpers, with zero Sphinx/RST/Markdown noise.
+  - Added numbered `# Step 1:` .. `# Step N:` walkthrough headers inside all long functions (`gather_metrics`, `generate_html`, `NQI.calculate`, `perform_installation`, `perform_uninstallation`, `parse_ffprobe_data`, `build_and_yield_tree`, `render_summary`, `main`).
+  - Documented fail-open / fail-closed rationale inline on all 20 broad `except Exception` handlers across the suite.
+- **Zero Behavioral Changes**: Verified 100% AST logic equivalence against `v6.0.4` (`HEAD`) across all 6 active modules; `_archive/` remains strictly untouched.
+
+---
+
 ## [6.0.4] - 2026-10-23
 
 ### Changed

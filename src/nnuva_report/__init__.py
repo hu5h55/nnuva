@@ -22,9 +22,10 @@ Security & Trust Boundaries:
 """
 
 APP_NAME = "nnuva-report"
-VERSION = "6.2.2"
+VERSION = "6.2.3"
 
 CHANGELOG_LINES = [
+    "v6.2.3 (2026-12-20) - UI/UX: Adopted ncrush v1.5.0 root symmetric bottom border (╰─⠋───⬡─╯) pairing persistent border-toned bottom-left Braille heartbeat with bottom-right ⬡/⬢ signature.",
     "v6.2.2 (2026-12-20) - UX: Adopted ncrush v1.4.0 Unix/Emacs/less/Vim navigation (viewport-aware v/Ctrl+V/Ctrl+F/PgDn & V/Alt+V/Ctrl+B/PgUp paging, d/Ctrl+D & u/Ctrl+U half-page, g/Home/< & G/End/> top/bottom, Ctrl+N/Ctrl+P line stepping, Ctrl+L Emacs recenter-top-bottom + full redraw, and ? boxed keymap overlay).",
     "v6.2.1 (2026-12-20) - FIX: Constrained find_ncrush_marker() strictly to the bottom-right box border signature ('─⬡─╯'/'─⬢─╯'/'-⬡-+'/'-⬢-+') so NQI hexagon glyphs in the footer legend or scrolled table rows never pulse.",
     "v6.2.0 (2026-12-20) - UI/UX: Integrated full ncrush v1.3.0 Terminal UI/UX design system into nnuva CLI (interactive L0->L1->L2 progressive drill-down, collapsible folders, 2-row hover preview, L1 file stream inspector, L1 quality summary & cache hygiene views, L2 safe action checkpoints, live Braille progress spinner, auto light/dark OSC 11 adaptation, -l/--list & -s/--summary static rounded-box modes, --json output, and subtle border-toned breathing ⬡/⬢ signature).",

@@ -12,6 +12,7 @@
 # ==============================================================================
 # CHANGELOG
 # ==============================================================================
+# v6.2.3 (2026-12-20) - UI/UX: Adopted ncrush v1.5.0 root symmetric bottom border (╰─⠋───⬡─╯) combining persistent border-toned bottom-left Braille heartbeat with bottom-right ⬡/⬢ signature in one atomic surgical pulse.
 # v6.2.2 (2026-12-20) - UX: Adopted ncrush v1.4.0 Unix/Emacs/less/Vim navigation (viewport-aware v/Ctrl+V/Ctrl+F/PgDn & V/Alt+V/Ctrl+B/PgUp paging, d/Ctrl+D & u/Ctrl+U half-page, g/Home/< & G/End/> top/bottom, Ctrl+N/Ctrl+P line stepping, Ctrl+L Emacs recenter-top-bottom + full redraw, and ? boxed keymap overlay).
 # v6.2.1 (2026-12-20) - FIX: Constrained find_ncrush_marker() to match only the bottom-right box border signature ('─⬡─╯'/'─⬢─╯'/'-⬡-+'/'-⬢-+') so NQI hexagon glyphs in the footer legend or scrolled table rows never pulse.
 # v6.2.0 (2026-12-20) - UI/UX: Integrated full ncrush v1.3.0 Terminal UI/UX design system (matching dockver & mdamn) with interactive L0->L1->L2 drill-down, collapsible folders, 2-row hover preview, L1 file stream inspector, L1 quality summary & cache hygiene views, L2 safe action checkpoints, live Braille progress spinner, auto light/dark OSC 11 adaptation, -l/--list & -s/--summary rounded-box static modes, --json output, and border-toned breathing ⬡/⬢ signature.
@@ -113,7 +114,7 @@ from typing import Optional, Dict, Any, Generator
 # ==============================================================================
 # CONFIGURATION & NCRUSH v1.3.0 ENGINE
 # ==============================================================================
-VERSION = "6.2.2"
+VERSION = "6.2.3"
 CACHE_VERSION = 4
 
 SUPPORTED_EXTS = {'.mkv', '.mp4', '.avi', '.ts', '.mov', '.webm', '.flv', '.m4v'}
@@ -581,6 +582,45 @@ def pad_cell(s: str, width: int, align: str = 'left', bg: str = '') -> str:
     return f'{bg}{s}{" " * pad}{RESET if bg else ""}'
 
 
+def ncrush_braille(t: Optional[float] = None, animated: bool = True, truecolor: Optional[bool] = None) -> str:
+    """
+    Input:
+      - Parameters:
+          * t (float | None): Optional monotonic timestamp override in seconds.
+          * animated (bool): True for border-toned 8 fps Braille heartbeat
+            ('⠋'..'⠏') in interactive mode; False for dim static '⠋' in static
+            or piped mode.
+          * truecolor (bool | None): Optional override for 24-bit vs 256-color
+            grayscale output (auto-detected via supports_truecolor() if None).
+      - External Sources:
+          * Monotonic clock time.monotonic() and module globals DARK_GRAY,
+            SPINNER_FRAMES, SIG_LO, SIG_HI, RESET.
+
+    Objective:
+      Render the root ncrush bottom-left Braille border heartbeat ('╰─⠋─...')
+      bounded within border-line luminance (SIG_LO..SIG_HI) using 24-bit RGB
+      or automatic 256-color grayscale fallback on Terminal.app.
+
+    Output:
+      - Return (str): Single visible-cell ANSI-styled Braille glyph.
+      - Side Effects: None (pure function of time and theme globals).
+
+    Example Output:
+      "\x1b[38;5;238m⠋\x1b[0m"
+    """
+    if not animated:
+        return f'{DARK_GRAY}{SPINNER_FRAMES[0]}{RESET}'
+    now = time.monotonic() if t is None else t
+    glyph = SPINNER_FRAMES[int(now * 8.0) % len(SPINNER_FRAMES)]
+    s = math.sin(-now * 3.0)
+    v = max(0, min(255, int(SIG_LO + (SIG_HI - SIG_LO) / (1.0 + math.exp(-5.0 * s)))))
+    use_tc = supports_truecolor() if truecolor is None else truecolor
+    if use_tc:
+        return f'\033[38;2;{v};{v};{v}m{glyph}{RESET}'
+    idx = 232 + max(0, min(23, int(round((v - 8) / 10.0))))
+    return f'\033[38;5;{idx}m{glyph}{RESET}'
+
+
 def ncrush_sig(t: Optional[float] = None, animated: bool = True, truecolor: Optional[bool] = None) -> str:
     """
     Input:
@@ -686,7 +726,12 @@ def render_junction_line(
         in_t, in_b = i in top_cuts, i in bot_cuts
         chars.append(ch_cr if (in_t and in_b) else ch_up if in_t else ch_dn if in_b else fill_ch)
 
-    if sig and len(chars) >= 3 and chars[-2] == fill_ch:
+    if sig and len(chars) >= 6 and chars[1] == fill_ch and chars[-2] == fill_ch:
+        body = (
+            f'{chars[0]}{RESET}{ncrush_braille(animated=sig_animated)}{col}'
+            f'{"".join(chars[2:-2])}{RESET}{ncrush_sig(animated=sig_animated)}{col}{chars[-1]}'
+        )
+    elif sig and len(chars) >= 3 and chars[-2] == fill_ch:
         body = f'{"".join(chars[:-2])}{RESET}{ncrush_sig(animated=sig_animated)}{col}{chars[-1]}'
     else:
         body = ''.join(chars)
@@ -800,6 +845,38 @@ def find_ncrush_marker(visible_lines: list) -> Optional[tuple]:
     return None
 
 
+def find_ncrush_braille(visible_lines: list) -> Optional[tuple]:
+    """
+    Input:
+      - Parameters:
+          * visible_lines (list[str]): Currently rendered screen rows in top-
+            to-bottom order.
+      - External Sources: None (uses ANSI_RE, SPINNER_FRAMES, char_width()).
+
+    Objective:
+      Locate the 1-based terminal (row, col) coordinates of the bottom-left
+      root Braille border glyph ('╰─⠋─...' or '+-⠋-...') so read_key_pulsed()
+      animates only that exact border cell and never matches body/footer text.
+
+    Output:
+      - Return (tuple[int, int] | None): 1-based (row, col) position, or None
+        if the box bottom border is scrolled out of the current viewport.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      (24, 5)
+    """
+    for r_idx in range(len(visible_lines) - 1, -1, -1):
+        plain = ANSI_RE.sub('', visible_lines[r_idx])
+        stripped = plain.lstrip(' ')
+        lead = len(plain) - len(stripped)
+        if len(stripped) >= 4 and stripped[2] in SPINNER_FRAMES:
+            if (stripped.startswith('╰─') and stripped[3] == '─') or (stripped.startswith('+-') and stripped[3] == '-'):
+                pos = lead + 2
+                return (r_idx + 1, sum(char_width(c) for c in plain[:pos]) + 1)
+    return None
+
+
 def recenter_scroll(sel_line: int, total_lines: int, avail_h: int, cycle_step: int = 0) -> int:
     """
     Input:
@@ -895,22 +972,29 @@ def _parse_key_from_fd(fd: int) -> str:
     return ch
 
 
-def read_key_pulsed(timeout: float = 0.5, marker_pos: Optional[tuple] = None, term_size: Optional[tuple] = None) -> Optional[str]:
+def read_key_pulsed(
+    timeout: float = 0.5,
+    marker_pos: Optional[tuple] = None,
+    term_size: Optional[tuple] = None,
+    braille_pos: Optional[tuple] = None,
+) -> Optional[str]:
     """
     Input:
       - Parameters:
           * timeout (float): Maximum seconds to poll before returning None.
           * marker_pos (tuple[int, int] | None): Optional 1-based (row, col)
-            of the bottom-right ncrush marker to animate in place.
+            of the bottom-right ncrush ⬡/⬢ signature to animate in place.
           * term_size (tuple[int, int] | None): Previous terminal dimensions
             used to detect resize events immediately.
+          * braille_pos (tuple[int, int] | None): Optional 1-based (row, col)
+            of the bottom-left ncrush Braille heartbeat cell to animate.
       - External Sources:
           * sys.stdin, sys.stdout, shutil.get_terminal_size(), time.monotonic().
 
     Objective:
       Wait for user keyboard input in 60ms slices (~16.6 fps) while pulsing
-      the single bottom-right ⬡/⬢ cell via CSI cursor positioning without
-      flickering or spawning background animation threads.
+      both the bottom-left Braille cell and bottom-right ⬡/⬢ cell in one
+      atomic CSI cursor-jump write without flickering or background threads.
 
     Output:
       - Return (str | None): Decoded key token, 'RESIZE' on terminal size
@@ -933,9 +1017,15 @@ def read_key_pulsed(timeout: float = 0.5, marker_pos: Optional[tuple] = None, te
             return _parse_key_from_fd(fd)
         if term_size is not None and shutil.get_terminal_size(term_size) != term_size:
             return 'RESIZE'
+        pulse_buf = []
+        if braille_pos is not None:
+            br, bc = braille_pos
+            pulse_buf.append(f'\033[{br};{bc}H{ncrush_braille(animated=True)}')
         if marker_pos is not None:
             r, c = marker_pos
-            sys.stdout.write(f'\033[{r};{c}H{ncrush_sig(animated=True)}')
+            pulse_buf.append(f'\033[{r};{c}H{ncrush_sig(animated=True)}')
+        if pulse_buf:
+            sys.stdout.write(''.join(pulse_buf))
             sys.stdout.flush()
 
 
@@ -1207,7 +1297,7 @@ class HomebaseManager:
         inner_w = max(62, min(88, tcols - 6))
         lines = [
             render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, '  '),
-            render_full_span_row(f'{CYAN}{BOLD}NNUVA SYSTEM INFO{RESET}  {GRAY}— v{VERSION} (ncrush v1.3.0){RESET}', inner_w, DARK_GRAY, '  '),
+            render_full_span_row(f'{CYAN}{BOLD}NNUVA SYSTEM INFO{RESET}  {GRAY}— v{VERSION} (ncrush v1.5.0){RESET}', inner_w, DARK_GRAY, '  '),
             render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, '  '),
             render_full_span_row(f'  {GRAY}Version:      {RESET}{WHITE}v{VERSION}{RESET}', inner_w, DARK_GRAY, '  '),
             render_full_span_row(f'  {GRAY}Binary:       {RESET}{WHITE}{exe_path}{RESET}', inner_w, DARK_GRAY, '  '),
@@ -4459,7 +4549,8 @@ def run_interactive(telemetry: dict, args) -> None:
 
             # Step 4: Poll keyboard input while pulsing ⬡/⬢ and dispatch key action
             marker_pos = find_ncrush_marker(screen_lines)
-            key = read_key_pulsed(timeout=0.5, marker_pos=marker_pos, term_size=tsize)
+            braille_pos = find_ncrush_braille(screen_lines)
+            key = read_key_pulsed(timeout=0.5, marker_pos=marker_pos, term_size=tsize, braille_pos=braille_pos)
             if key is None or key == 'RESIZE':
                 continue
             if key == 'CTRL_C':
@@ -4790,7 +4881,7 @@ def main() -> None:
       # NNUVA v6.2.0
     """
     # Step 1: Parse CLI flags and apply optional CJK/theme settings
-    parser = argparse.ArgumentParser(description=f'NNUVA v{VERSION} — video file analyzer (ncrush v1.3.0 TUI/CLI)')
+    parser = argparse.ArgumentParser(description=f'NNUVA v{VERSION} — video file analyzer (ncrush v1.5.0 TUI/CLI)')
     parser.add_argument('paths', nargs='*', default=[], help='Video files, directories, or glob patterns')
     parser.add_argument('-R', '--recursive', action='store_true', help='Recurse directories (enabled by default)')
     parser.add_argument('-a', '--all', action='store_true', help='Show extended technical columns (Bitrate & Audio) on wide terminals')

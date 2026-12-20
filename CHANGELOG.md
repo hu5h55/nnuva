@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [6.2.1] - 2026-12-20
+
+### Fixed
+- **Footer Legend Pulse Collision (`find_ncrush_marker`)**: Constrained `find_ncrush_marker()` to match strictly the trailing box border signature (`─⬡─╯` / `─⬢─╯` / `-⬡-+` / `-⬢-+`) instead of any `⬡`/`⬢` character on screen. Prevents the border breathing animation from targeting the `⬢⬡⬡ Sub` NQI legend glyph in the footer bar or NQI table cells when scrolled.
+
+---
+
 ## [6.2.0] - 2026-12-20
 
 ### Added

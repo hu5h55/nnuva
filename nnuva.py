@@ -12,6 +12,7 @@
 # ==============================================================================
 # CHANGELOG
 # ==============================================================================
+# v6.2.1 (2026-12-20) - FIX: Constrained find_ncrush_marker() to match only the bottom-right box border signature ('─⬡─╯'/'─⬢─╯'/'-⬡-+'/'-⬢-+') so NQI hexagon glyphs in the footer legend or scrolled table rows never pulse.
 # v6.2.0 (2026-12-20) - UI/UX: Integrated full ncrush v1.3.0 Terminal UI/UX design system (matching dockver & mdamn) with interactive L0->L1->L2 drill-down, collapsible folders, 2-row hover preview, L1 file stream inspector, L1 quality summary & cache hygiene views, L2 safe action checkpoints, live Braille progress spinner, auto light/dark OSC 11 adaptation, -l/--list & -s/--summary rounded-box static modes, --json output, and border-toned breathing ⬡/⬢ signature.
 # v6.1.0 (2026-12-19) - DOCS/AUDIT: Upgraded nnuva CLI and nnuva-report package to nclear VISIBILITY audit-grade documentation contracts with zero behavioral changes.
 # v6.0.4 (2026-10-23) - UI/UX: Synchronized suite version with nnuva-report integrated footer kebab menu.
@@ -111,7 +112,7 @@ from typing import Optional, Dict, Any, Generator
 # ==============================================================================
 # CONFIGURATION & NCRUSH v1.3.0 ENGINE
 # ==============================================================================
-VERSION = "6.2.0"
+VERSION = "6.2.1"
 CACHE_VERSION = 4
 
 SUPPORTED_EXTS = {'.mkv', '.mp4', '.avi', '.ts', '.mov', '.webm', '.flv', '.m4v'}
@@ -777,22 +778,23 @@ def find_ncrush_marker(visible_lines: list) -> Optional[tuple]:
 
     Objective:
       Locate the 1-based terminal (row, col) coordinates of the bottom-most
-      visible ⬡/⬢ border signature marker so read_key_pulsed() can pulse that
-      single cell in place without redrawing the frame.
+      visible ncrush box border signature ('─⬡─╯', '─⬢─╯', '-⬡-+', or '-⬢-+')
+      so read_key_pulsed() pulses only that single border cell in place and
+      never matches NQI hexagon glyphs inside table rows or the footer legend.
 
     Output:
       - Return (tuple[int, int] | None): 1-based (row, col) position, or None
-        if no marker is visible in the current viewport slice.
+        if the box bottom border is scrolled out of the current viewport.
       - Side Effects: None (pure function).
 
     Example Output:
       (24, 98)
     """
     for r_idx in range(len(visible_lines) - 1, -1, -1):
-        plain = ANSI_RE.sub('', visible_lines[r_idx])
-        for ch in ('⬡', '⬢'):
-            pos = plain.rfind(ch)
-            if pos != -1:
+        plain = ANSI_RE.sub('', visible_lines[r_idx]).rstrip()
+        for suffix in ('─⬡─╯', '─⬢─╯', '-⬡-+', '-⬢-+'):
+            if plain.endswith(suffix):
+                pos = len(plain) - 3
                 return (r_idx + 1, sum(char_width(c) for c in plain[:pos]) + 1)
     return None
 

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [6.2.2] - 2026-12-20
+
+### Added
+- **`ncrush` v1.4.0 Unix / Emacs / `less` / Vim Navigation**:
+  - Viewport-aware full-page (`v`, `Ctrl+V`, `Ctrl+F`, `PgDn` and `V`, `Alt+V`, `Ctrl+B`, `PgUp`) and half-page (`d`/`Ctrl+D`, `u`/`Ctrl+U`) scrolling.
+  - Top/bottom jump (`g`/`Home`/`<`, `G`/`End`/`>`), Emacs line stepping (`Ctrl+N`/`Ctrl+P`), and `Ctrl+L` Emacs-style recenter-top-bottom (`center → top → bottom`) with full clean screen redraw (`\033[2J\033[H`).
+  - Boxed `?` Keybindings Reference overlay card.
+
+---
+
 ## [6.2.1] - 2026-12-20
 
 ### Fixed

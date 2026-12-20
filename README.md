@@ -1,4 +1,4 @@
-# NNUVA Suite (v6.2.1)
+# NNUVA Suite (v6.2.2)
 
 **NNUVA** (`Nic's Nearly Universal Video Analyzer`) is a high-performance, multithreaded media analyzer and interactive dashboard generator powered by the zero-dependency [`ncrush`](https://github.com/hu5h55/ncrush) Terminal UI/UX design system.
 

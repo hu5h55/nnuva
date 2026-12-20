@@ -12,6 +12,7 @@
 # ==============================================================================
 # CHANGELOG
 # ==============================================================================
+# v6.2.4 (2026-12-21) - PERF/FIX: Replaced os.walk()+stat() discovery with fast iterative os.scandir() (extension-first check, skip hidden/VCS/node_modules, live directory progress, instant Ctrl+C cancellation); lazy-loaded ffprobe_cache.json inside spinner; switched CacheManager.save() to atomic compact JSON (temp file + os.replace) so Ctrl+C can never stall on a blank screen or corrupt the cache.
 # v6.2.3 (2026-12-20) - UI/UX: Adopted ncrush v1.5.0 root symmetric bottom border (╰─⠋───⬡─╯) combining persistent border-toned bottom-left Braille heartbeat with bottom-right ⬡/⬢ signature in one atomic surgical pulse.
 # v6.2.2 (2026-12-20) - UX: Adopted ncrush v1.4.0 Unix/Emacs/less/Vim navigation (viewport-aware v/Ctrl+V/Ctrl+F/PgDn & V/Alt+V/Ctrl+B/PgUp paging, d/Ctrl+D & u/Ctrl+U half-page, g/Home/< & G/End/> top/bottom, Ctrl+N/Ctrl+P line stepping, Ctrl+L Emacs recenter-top-bottom + full redraw, and ? boxed keymap overlay).
 # v6.2.1 (2026-12-20) - FIX: Constrained find_ncrush_marker() to match only the bottom-right box border signature ('─⬡─╯'/'─⬢─╯'/'-⬡-+'/'-⬢-+') so NQI hexagon glyphs in the footer legend or scrolled table rows never pulse.
@@ -114,7 +115,7 @@ from typing import Optional, Dict, Any, Generator
 # ==============================================================================
 # CONFIGURATION & NCRUSH v1.3.0 ENGINE
 # ==============================================================================
-VERSION = "6.2.3"
+VERSION = "6.2.4"
 CACHE_VERSION = 4
 
 SUPPORTED_EXTS = {'.mkv', '.mp4', '.avi', '.ts', '.mov', '.webm', '.flv', '.m4v'}
@@ -1050,7 +1051,8 @@ def run_with_spinner(
             screen buffer; False for single-line inline TTY progress.
           * enabled (bool): Disable spinner output explicitly when False.
           * progress (bool): When True, inject on_progress(pct, detail, done,
-            total) callback into fn kwargs for live percentage/phase updates.
+            total) and cancel_event (threading.Event) callbacks into fn kwargs
+            for live percentage/phase updates and instant Ctrl+C cancellation.
           * **kwargs: Keyword arguments forwarded to fn.
       - External Sources:
           * sys.stdout TTY status and shutil.get_terminal_size().
@@ -1059,8 +1061,9 @@ def run_with_spinner(
       Execute a blocking scan or probe task while rendering a smooth 10-frame
       Braille spinner (⠋..⠏) with optional 10-cell progress bar, percentage,
       and active phase label on interactive TTYs. Emit zero spinner bytes when
-      stdout is piped or enabled is False, and re-raise any worker exception
-      faithfully after restoring cursor visibility.
+      stdout is piped or enabled is False, signal cancel_event immediately on
+      KeyboardInterrupt so background traversal stops cleanly, and re-raise any
+      worker exception faithfully after restoring cursor visibility.
 
     Output:
       - Return (Any): Exact return value produced by fn(*args, **kwargs).
@@ -1076,11 +1079,12 @@ def run_with_spinner(
     if color is None:
         color = CYAN
 
-    # Step 2: Launch worker thread with thread-safe progress callback bridge
+    # Step 2: Launch worker thread with thread-safe progress and cancellation bridges
     state = {'pct': None, 'detail': ''}
     state_lock = threading.Lock()
     result, err = [None], [None]
     finished = threading.Event()
+    cancel_event = threading.Event()
 
     def _report(pct=None, detail=None, done=None, total=None):
         """Input: progress metrics -> Objective: thread-safely update spinner state -> Output: None."""
@@ -1095,6 +1099,7 @@ def run_with_spinner(
     call_kwargs = dict(kwargs)
     if progress:
         call_kwargs['on_progress'] = _report
+        call_kwargs['cancel_event'] = cancel_event
 
     def _worker():
         """Input: closure fn/args -> Objective: execute task and capture return or exception -> Output: None."""
@@ -1143,6 +1148,10 @@ def run_with_spinner(
             if finished.wait(0.08):
                 break
             idx += 1
+    except BaseException:
+        # Signal immediate cancellation to background worker on KeyboardInterrupt or signal before restoring TTY.
+        cancel_event.set()
+        raise
     finally:
         if not clear_screen:
             sys.stdout.write('\033[2K\r\033[?25h')
@@ -1323,17 +1332,16 @@ class CacheManager:
                 (default True; toggled by main() based on install/CLI flags).
           - External Sources:
               * User home directory via Path.home().
-              * Optional ~/.nnuva/ffprobe_cache.json loaded via load().
 
         Objective:
-          Initialize the thread lock, dirty/session counters, cache file
-          location, and load any existing version-matching cache entries into
-          memory.
+          Initialize the thread lock, dirty/session counters, and cache file
+          location without performing blocking multi-megabyte JSON reads at
+          module import time. Disk loading is deferred lazily to
+          ensure_loaded() when cache access is actually needed.
 
         Output:
           - Return (None): Initializes CacheManager state in place.
-          - Side Effects: Invokes self.load() (read-only cache load, plus
-            cleanup of deprecated ffprobe_cache.enc if found).
+          - Side Effects: None (lazy disk load deferred to ensure_loaded()).
 
         Example Output:
           # CacheManager(enabled=False).filepath -> PosixPath('/home/hu5h/.nnuva/ffprobe_cache.json')
@@ -1345,7 +1353,34 @@ class CacheManager:
         self.is_dirty = False
         self.additions_this_session = 0
         self.enabled = enabled
-        self.load()
+        self._loaded = False
+
+    def ensure_loaded(self):
+        """
+        Input:
+          - Parameters:
+              * self: CacheManager instance.
+          - External Sources:
+              * Local ~/.nnuva/ffprobe_cache.json via load() on first call.
+
+        Objective:
+          Thread-safely load ffprobe_cache.json once on first access using a
+          double-checked lock so CLI startup (--version, --help, spinner launch)
+          never stalls before the UI renders.
+
+        Output:
+          - Return (None): Guarantees self._loaded is True and self.data is
+            populated.
+          - Side Effects: Invokes self.load() on the first call only.
+
+        Example Output:
+          # global_cache.ensure_loaded() -> None
+        """
+        if self._loaded:
+            return
+        with self.lock:
+            if not self._loaded:
+                self.load()
 
     def load(self):
         """
@@ -1364,7 +1399,8 @@ class CacheManager:
           stale-version keys were dropped, or reset to {} if JSON is corrupt.
 
         Output:
-          - Return (None): Populates self.data and self.is_dirty in place.
+          - Return (None): Populates self.data, self._loaded, and self.is_dirty
+            in place.
           - Side Effects:
               * Unlinks ~/.nnuva/ffprobe_cache.enc if present.
               * Reads ~/.nnuva/ffprobe_cache.json if present.
@@ -1391,6 +1427,7 @@ class CacheManager:
             except Exception:
                 # Fail-open on corrupt or unreadable cache JSON: discard broken cache and re-probe cleanly.
                 self.data = {}
+        self._loaded = True
 
     def get(self, key):
         """
@@ -1399,7 +1436,7 @@ class CacheManager:
               * self: CacheManager instance.
               * key (str): Composite cache key formatted as
                 v{CACHE_VERSION}_{abs_path}_{size_bytes}_{mtime}.
-          - External Sources: None (reads in-memory self.data dict).
+          - External Sources: Local cache JSON lazily loaded via ensure_loaded().
 
         Objective:
           Look up a previously cached raw ffprobe JSON payload by its
@@ -1408,11 +1445,12 @@ class CacheManager:
         Output:
           - Return (dict | None): Cached raw ffprobe dictionary, or None if
             key is not present.
-          - Side Effects: None (read-only dictionary lookup).
+          - Side Effects: Triggers lazy cache load on first call.
 
         Example Output:
           {"format": {"duration": "7200.5", "bit_rate": "12500000"}, "streams": [...]}
         """
+        self.ensure_loaded()
         return self.data.get(key)
 
     def set(self, key, val):
@@ -1422,7 +1460,7 @@ class CacheManager:
               * self: CacheManager instance.
               * key (str): Composite cache key for the probed media file.
               * val (dict): Raw JSON dictionary returned by ffprobe.
-          - External Sources: None (updates in-memory self.data under lock).
+          - External Sources: Local cache JSON lazily loaded via ensure_loaded().
 
         Objective:
           Thread-safely store a raw ffprobe payload in self.data, increment
@@ -1437,6 +1475,7 @@ class CacheManager:
         Example Output:
           # global_cache.additions_this_session incremented by 1
         """
+        self.ensure_loaded()
         with self.lock:
             if key not in self.data:
                 self.additions_this_session += 1
@@ -1452,33 +1491,50 @@ class CacheManager:
               * force (bool): When True, flush dirty entries even if
                 self.enabled is False (used by explicit --prune runs).
           - External Sources:
-              * Local filesystem path ~/.nnuva/ffprobe_cache.json.
+              * Local filesystem path ~/.nnuva/ffprobe_cache.json and a sibling
+                temporary file for atomic POSIX replacement.
 
         Objective:
-          Persist self.data to ~/.nnuva/ffprobe_cache.json when caching is
-          enabled (or forced) and self.is_dirty is True, resetting is_dirty
-          on success or printing a non-fatal warning on write failure.
+          Atomically persist self.data to ~/.nnuva/ffprobe_cache.json as
+          compact JSON when caching is enabled (or forced) and self.is_dirty
+          is True. Write to a sibling temporary file and os.replace() so a
+          mid-write Ctrl+C or crash can never truncate or corrupt the cache.
 
         Output:
-          - Return (None): Writes JSON to disk or prints warning to stdout.
+          - Return (None): Writes compact JSON atomically to disk or prints a
+            non-fatal warning on write failure.
           - Side Effects:
               * Creates ~/.nnuva directory if absent.
-              * Overwrites ~/.nnuva/ffprobe_cache.json when dirty.
+              * Writes temp file and atomically replaces ffprobe_cache.json.
 
         Example Output:
-          # Writes pretty-printed JSON to /home/hu5h/.nnuva/ffprobe_cache.json
+          # Atomically replaces /home/hu5h/.nnuva/ffprobe_cache.json with compact JSON
         """
         if not self.enabled and not force:
             return
-        if self.is_dirty:
+        if not self.is_dirty:
+            return
+        tmp_path = self.dir / f'.ffprobe_cache.{os.getpid()}.{threading.get_ident()}.tmp'
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            with self.lock:
+                snapshot = dict(self.data)
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(snapshot, f, separators=(',', ':'))
+                f.flush()
+            os.replace(tmp_path, self.filepath)
+            self.is_dirty = False
+        except BaseException as e:
+            # Clean up partial temp file on any error or KeyboardInterrupt so ffprobe_cache.json stays intact.
             try:
-                self.dir.mkdir(parents=True, exist_ok=True)
-                with open(self.filepath, 'w', encoding='utf-8') as f:
-                    json.dump(self.data, f, indent=2)
-                self.is_dirty = False
-            except Exception as e:
-                # Fail-open on cache write error: warn user without discarding already-computed scan output.
-                print(f"{Color.RED}Warning: Could not save cache to {self.filepath} ({e}){Color.RESET}")
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                # Fail-open on temp file cleanup error after aborted write.
+                pass
+            if isinstance(e, (KeyboardInterrupt, SystemExit)):
+                raise
+            print(f"{Color.RED}Warning: Could not save cache to {self.filepath} ({e}){Color.RESET}")
 
     def prune(self) -> int:
         """
@@ -1499,12 +1555,13 @@ class CacheManager:
         Output:
           - Return (int): Count of stale cache entries removed.
           - Side Effects:
-              * Mutates self.data and forces a write to ffprobe_cache.json
-                when at least one stale entry is removed.
+              * Mutates self.data and forces an atomic write to
+                ffprobe_cache.json when at least one stale entry is removed.
 
         Example Output:
           14
         """
+        self.ensure_loaded()
         prefix = f"v{CACHE_VERSION}_"
         stale_keys = []
         for key in list(self.data.keys()):
@@ -2324,9 +2381,10 @@ def is_valid_media(filepath: Path) -> bool:
     Example Output:
       True
     """
-    if not filepath.is_file() or filepath.suffix.lower() not in SUPPORTED_EXTS: return False
+    if filepath.suffix.lower() not in SUPPORTED_EXTS: return False
     path_lower = str(filepath).lower()
-    return not ('sample' in path_lower and re.search(r'(^|[\W_])sample([\W_]|$)', path_lower))
+    if 'sample' in path_lower and re.search(r'(^|[\W_])sample([\W_]|$)', path_lower): return False
+    return filepath.is_file()
 
 def parse_ffprobe_data(data: dict, filepath: Path, size_bytes: int, dir_name: str, nqi_audio: bool) -> dict:
     """
@@ -3039,7 +3097,12 @@ def _relative_group(filepath: Path, root_base: Path) -> tuple:
     return (parts[0], '/'.join(parts[1:]))
 
 
-def discover_media_files(paths: list, find_query: Optional[str] = None) -> tuple:
+def discover_media_files(
+    paths: list,
+    find_query: Optional[str] = None,
+    on_progress=None,
+    cancel_event: Optional[threading.Event] = None,
+) -> tuple:
     """
     Input:
       - Parameters:
@@ -3047,13 +3110,20 @@ def discover_media_files(paths: list, find_query: Optional[str] = None) -> tuple
             (defaults to non-hidden entries in current directory when empty).
           * find_query (str | None): Optional case-insensitive substring/fuzzy
             path filter.
+          * on_progress (callable | None): Optional spinner progress callback
+            receiving (pct=..., detail=...) during directory traversal.
+          * cancel_event (threading.Event | None): Optional cancellation event
+            checked during traversal to abort promptly on Ctrl+C.
       - External Sources:
-          * Local filesystem via Path.iterdir(), Path.glob(), and os.walk().
+          * Local filesystem via Path.iterdir(), Path.glob(), and iterative
+            os.scandir() (follow_symlinks=False, zero stat() on non-videos).
 
     Objective:
-      Discover all unique supported video files under paths (skipping sample
-      directories/clips) and apply optional exact + Levenshtein fuzzy --find
-      filtering.
+      Discover all unique supported video files under paths using fast
+      iterative os.scandir() without following symlink loops, skipping
+      hidden/VCS/cache subdirectories and sample clips while emitting live
+      throttled discovery progress, then apply optional exact + Levenshtein
+      fuzzy --find filtering.
 
     Output:
       - Return (tuple[list[Path], Path, str, bool]):
@@ -3069,7 +3139,7 @@ def discover_media_files(paths: list, find_query: Optional[str] = None) -> tuple
     # Step 1: Resolve target path list and grouping anchor directory
     if not paths:
         try:
-            eff_paths = [f.name for f in Path('.').iterdir() if not f.name.startswith('.')]
+            eff_paths = sorted(f.name for f in Path('.').iterdir() if not f.name.startswith('.'))
         except Exception:
             # Fail-open on unreadable current directory: return empty discovery cleanly.
             eff_paths = []
@@ -3081,12 +3151,22 @@ def discover_media_files(paths: list, find_query: Optional[str] = None) -> tuple
         root_base = first_p.resolve() if (len(eff_paths) == 1 and first_p.is_dir()) else Path.cwd().resolve()
         root_label = str(first_p.resolve()) if len(eff_paths) == 1 else f'{len(eff_paths)} paths'
 
-    # Step 2: Walk directories and expand globs while filtering sample clips
+    # Step 2: Walk directories via iterative os.scandir() checking extension before stat()
+    skip_dirs = {'sample', 'node_modules', '__pycache__', '.git', '.venv', 'venv'}
+    sample_re = re.compile(r'(^|[\W_])sample([\W_]|$)')
     files = []
-    for p_str in eff_paths:
+    dirs_seen = 0
+    last_report = time.monotonic()
+    total_roots = max(1, len(eff_paths))
+
+    for root_idx, p_str in enumerate(eff_paths):
+        if cancel_event and cancel_event.is_set():
+            raise KeyboardInterrupt
         p = Path(p_str)
         if '*' in p_str or '?' in p_str or not p.exists():
             for f in Path('.').glob(p_str):
+                if cancel_event and cancel_event.is_set():
+                    raise KeyboardInterrupt
                 if is_valid_media(f):
                     files.append(f.resolve())
                 elif f.is_dir() and is_valid_dir(f):
@@ -3096,10 +3176,59 @@ def discover_media_files(paths: list, find_query: Optional[str] = None) -> tuple
             continue
         if p.is_file() and is_valid_media(p):
             files.append(p.resolve())
-        elif p.is_dir() and is_valid_dir(p):
-            for root, dirs, files_in_root in os.walk(p):
-                dirs[:] = sorted(d for d in dirs if is_valid_dir(Path(root) / d))
-                files.extend((Path(root) / fname).resolve() for fname in files_in_root if is_valid_media(Path(root) / fname))
+            continue
+        if not (p.is_dir() and is_valid_dir(p)):
+            continue
+
+        top_name = p.name or str(p)
+        stack = [str(p)]
+        while stack:
+            if cancel_event and cancel_event.is_set():
+                raise KeyboardInterrupt
+            cur_dir = stack.pop()
+            dirs_seen += 1
+            if on_progress and (dirs_seen & 63) == 0:
+                now = time.monotonic()
+                if now - last_report >= 0.12:
+                    last_report = now
+                    pct = 2 + int(((root_idx + 0.5) / total_roots) * 14)
+                    on_progress(
+                        pct=min(16, pct),
+                        detail=f'Scanning {top_name} · {dirs_seen:,} dirs · {len(files)} videos',
+                    )
+            try:
+                subdirs = []
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        name = entry.name
+                        try:
+                            is_dir = entry.is_dir(follow_symlinks=False)
+                        except OSError:
+                            # Fail-open on broken symlink or transient stat error during scan.
+                            continue
+                        if is_dir:
+                            if name.startswith('.') or name.lower() in skip_dirs:
+                                continue
+                            subdirs.append(entry.path)
+                        else:
+                            dot = name.rfind('.')
+                            if dot == -1 or name[dot:].lower() not in SUPPORTED_EXTS:
+                                continue
+                            ep_lower = entry.path.lower()
+                            if 'sample' in ep_lower and sample_re.search(ep_lower):
+                                continue
+                            try:
+                                if entry.is_file(follow_symlinks=True):
+                                    files.append(Path(entry.path).resolve())
+                            except OSError:
+                                # Fail-open on unreadable or broken media symlink target.
+                                continue
+                if subdirs:
+                    subdirs.sort(reverse=True)
+                    stack.extend(subdirs)
+            except OSError:
+                # Fail-open on permission-denied or vanished subdirectories during recursive walk.
+                continue
 
     unique_files = sorted(set(files), key=lambda x: str(x).lower())
 
@@ -3128,6 +3257,7 @@ def collect_media_telemetry(
     nqi_audio: bool = False,
     find_query: Optional[str] = None,
     on_progress=None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict:
     """
     Input:
@@ -3138,22 +3268,26 @@ def collect_media_telemetry(
           * find_query (str | None): Optional --find filter query.
           * on_progress (callable | None): Optional ncrush spinner callback
             accepting (pct=..., detail=...).
+          * cancel_event (threading.Event | None): Optional cancellation event
+            signaled on Ctrl+C to halt discovery and probing cleanly.
       - External Sources:
+          * Local ffprobe cache lazily loaded via global_cache.ensure_loaded().
           * Filesystem discovery via discover_media_files().
           * Concurrent ffprobe/cache probing via ThreadPoolExecutor(analyze_file).
           * Wall-clock timestamp via datetime.datetime.now().
 
     Objective:
-      Run the complete media discovery and concurrent ffprobe telemetry scan,
-      emitting live percentage and active-folder progress updates for
-      run_with_spinner() and normalizing each file record with abs_path,
-      group, sub_path, and numeric nqi_num fields.
+      Lazily load the ffprobe cache, run fast os.scandir() media discovery and
+      concurrent ffprobe telemetry probing with live percentage/folder spinner
+      updates, persist any dirty cache entries atomically before the spinner
+      clears, and return the normalized telemetry bundle.
 
     Output:
       - Return (dict): Telemetry bundle with keys 'root_label', 'root_base',
         'files', 'find_query', 'fuzzy_used', and 'scanned_at'.
       - Side Effects: Spawns up to MAX_THREADS worker threads executing
-        analyze_file() (cache lookups and read-only ffprobe subprocesses).
+        analyze_file() and atomically saves ~/.nnuva/ffprobe_cache.json when
+        dirty and caching is enabled.
 
     Example Output:
       {
@@ -3165,22 +3299,34 @@ def collect_media_telemetry(
           'scanned_at': '22:15:00',
       }
     """
-    # Step 1: Discover and filter target video files
+    # Step 1: Lazily load ffprobe cache inside spinner so startup never freezes on a blank terminal
+    if global_cache.enabled and not global_cache._loaded:
+        if on_progress:
+            on_progress(pct=1, detail='Loading ffprobe cache...')
+        global_cache.ensure_loaded()
+
+    # Step 2: Discover and filter target video files with live directory progress
     if on_progress:
         on_progress(pct=2, detail='Discovering video files...')
 
-    unique_files, root_base, root_label, fuzzy_used = discover_media_files(paths, find_query)
+    unique_files, root_base, root_label, fuzzy_used = discover_media_files(
+        paths, find_query, on_progress=on_progress, cancel_event=cancel_event
+    )
     total = len(unique_files)
     if on_progress:
-        on_progress(pct=8, detail=f'Found {total} video files · probing...')
+        on_progress(pct=18, detail=f'Found {total} video files · probing...')
 
-    # Step 2: Probe all discovered files concurrently and attach grouping metadata
+    # Step 3: Probe all discovered files concurrently and attach grouping metadata
     results = []
     if total > 0:
         done = 0
         with ThreadPoolExecutor(max_workers=MAX_THREADS) as ex:
             fut_map = {ex.submit(analyze_file, fp, nqi_audio): fp for fp in unique_files}
             for fut in as_completed(fut_map):
+                if cancel_event and cancel_event.is_set():
+                    for pending in fut_map:
+                        pending.cancel()
+                    raise KeyboardInterrupt
                 fp = fut_map[fut]
                 done += 1
                 res = fut.result()
@@ -3193,10 +3339,16 @@ def collect_media_telemetry(
                     res['nqi_num'] = int(res['NQI']) if str(res.get('NQI', '')).isdigit() else -1
                     results.append(res)
                 if on_progress and (done == total or done % max(1, total // 40) == 0):
-                    pct = 10 + int((done / total) * 88)
+                    pct = 18 + int((done / total) * 78)
                     on_progress(pct=pct, detail=f'{done}/{total} · {fp.parent.name}')
 
+    # Step 4: Sort results and atomically flush dirty cache inside the active spinner
     results.sort(key=lambda r: (r['group'].lower(), r['sub_path'].lower(), r['file'].lower()))
+    if global_cache.enabled and global_cache.is_dirty:
+        if on_progress:
+            on_progress(pct=98, detail='Saving cache...')
+        global_cache.save()
+
     if on_progress:
         on_progress(pct=100, detail=f'{len(results)} files analyzed')
 
@@ -3666,6 +3818,7 @@ def render_overview_card(
                 lines.append(render_grid_row(row_cells, widths, aligns, DARK_GRAY, indent, selected=is_sel))
 
     # Step 3: Render interactive anchored bars + 2-row hover preview OR static -l footers
+    global_cache.ensure_loaded()
     c_path = global_cache.filepath
     c_sz = format_size(c_path.stat().st_size) if c_path.exists() else '0B'
     c_cnt = len(global_cache.data)
@@ -4213,6 +4366,7 @@ def render_cache_view(
       (['  ╭──────...──────╮', '  │ CACHE & LIBRARY HYGIENE ... │', ..., '  ╰──...⬡─╯'], 8)
     """
     inner_w = layout['inner_w']
+    global_cache.ensure_loaded()
     c_path = global_cache.filepath
     c_sz = format_size(c_path.stat().st_size) if c_path.exists() else '0B'
     c_cnt = len(global_cache.data)
@@ -4634,12 +4788,14 @@ def run_interactive(telemetry: dict, args) -> None:
                                 global_cache.filepath.unlink()
                                 global_cache.data.clear()
                                 global_cache.is_dirty = False
+                                global_cache._loaded = True
                                 status_msg = (True, 'Cleared ffprobe_cache.json.')
                             except Exception as exc:
                                 # Fail-open on unlink failure: report OS error cleanly inside the Cache Hygiene card.
                                 status_msg = (False, f'Failed to clear cache: {exc}')
                         else:
                             global_cache.data.clear()
+                            global_cache._loaded = True
                             status_msg = (True, 'Cache was already empty.')
                     l2_act = None
                 elif key == 'ENTER' and checkpoint_btn == 1:
@@ -4921,6 +5077,7 @@ def main() -> None:
             print(f'{GRAY}Cache already empty.{RESET}')
         sys.exit(0)
     if args.info:
+        global_cache.ensure_loaded()
         global_homebase.display_info(global_cache.filepath, os.path.abspath(__file__), len(global_cache.data))
         sys.exit(0)
     if args.install:
@@ -4967,13 +5124,13 @@ def main() -> None:
         )
     except KeyboardInterrupt:
         sys.exit(f'\n{RED}Aborted.{RESET}')
-    finally:
-        if args.prune:
-            pruned = global_cache.prune()
-            if pruned > 0 and not args.json:
-                print(f'{GREEN}✓ Pruned {pruned} stale cache entries.{RESET}', file=sys.stderr if not sys.stdout.isatty() else sys.stdout)
-        else:
-            global_cache.save()
+
+    if args.prune:
+        pruned = global_cache.prune()
+        if pruned > 0 and not args.json:
+            print(f'{GREEN}✓ Pruned {pruned} stale cache entries.{RESET}', file=sys.stderr if not sys.stdout.isatty() else sys.stdout)
+    elif global_cache.is_dirty:
+        global_cache.save()
 
     if telemetry.get('fuzzy_used') and not args.json:
         print(f'{GRAY}(no exact matches; showing fuzzy results for "{args.find}"){RESET}', file=sys.stderr)

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [6.2.4] - 2026-12-21
+
+### Fixed & Improved
+- **Fast `os.scandir()` Media Discovery & Live Progress**: Replaced recursive `os.walk()` + `Path.is_file()` traversal (which issued `stat()` syscalls on every non-video file and stalled at `2% · Discovering video files...` in deep trees like `~/docker`) with an iterative `os.scandir()` walker that checks extensions on `entry.name` first, skips hidden/VCS/`node_modules`/`__pycache__` directories, never follows symlink loops, and streams live folder/dir counts into the spinner (`Scanning <dir> · N dirs · M videos`).
+- **Extension-First `is_valid_media()`**: Checks `SUPPORTED_EXTS` and sample-clip regex before `filepath.is_file()`.
+- **Lazy Cache Loading & Atomic Compact-JSON Save**: Deferred loading `~/.nnuva/ffprobe_cache.json` out of module import time into the active spinner, switched `CacheManager.save()` to compact JSON written to a sibling temp file + atomic `os.replace()` (preventing `Ctrl+C` truncation/corruption and blank-screen post-spinner freezes), and added immediate `cancel_event` propagation on `KeyboardInterrupt`.
+
+---
+
 ## [6.2.3] - 2026-12-20
 
 ### Added

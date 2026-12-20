@@ -1,9 +1,9 @@
-# NNUVA Suite (v6.1.0)
+# NNUVA Suite (v6.2.0)
 
-**NNUVA** (`Nic's Nearly Universal Video Analyzer`) is a high-performance, multithreaded media analyzer and interactive dashboard generator.
+**NNUVA** (`Nic's Nearly Universal Video Analyzer`) is a high-performance, multithreaded media analyzer and interactive dashboard generator powered by the zero-dependency [`ncrush`](https://github.com/hu5h55/ncrush) Terminal UI/UX design system.
 
 It brings together:
-1. **`nnuva`**: Lightning-fast CLI terminal analyzer that outputs dynamically aligned, color-coded matrices of codecs, bitrates, HDR profiles, and audio tracks.
+1. **`nnuva`**: Lightning-fast zero-dependency `ncrush` TUI/CLI analyzer featuring progressive `L0 → L1 → L2` drill-down, collapsible media folders, inline `ffprobe` stream inspection, safe L2 maintenance checkpoints, live Braille progress spinners, automatic light/dark terminal adaptation, and `-l` / `-s` / `--json` / `-p` non-interactive output modes.
 2. **`nnuva-report`**: Automated SQLite analytics engine and interactive HTML5 web dashboard with multi-mode themes (OLED / Dark / Light), Chart.js visualizations, and media health metrics.
 
 ---
@@ -50,18 +50,14 @@ nnuva /path/to/movies
 # Scan using wildcards (wrap in quotes to prevent shell expansion)
 nnuva "*.mkv"
 
-### Profiles & Options
-NNUVA includes custom profiles to swap which columns are displayed without cluttering smaller monitors:
-
-* `nnuva` : Default view (Size, Runtime, Resolution, Video, Audio, Subs, HDR).
-* `nnuva --tech` : Swap out Subs/HDR for Bitrate, Framerate, and Color Depth.
-* `nnuva --lang` : Focus entirely on Audio, Subtitles, and embedded language tracks.
-* `nnuva -a` : Flood the terminal with every available data column.
-
-Want to build your own view? Just pass the exact columns you want to see:
-\`\`\`bash
-nnuva --res --video --bitrate --audio
-\`\`\`
+### Output Modes & Options
+* `nnuva [paths]` : Launch interactive `ncrush` TUI (`L0 → L1 → L2` drill-down, `Space` fold/expand, `/` live filter, `s` sort, `a` Quality Summary, `c` Cache Hygiene, `r` rescan). Auto-falls back to `-l` when piped.
+* `nnuva -l` / `--list` : Print non-interactive rounded-box library table and exit (add `--expand` or `--full` to expand all folders; add `-a` for extended Bitrate & Audio columns on wide terminals).
+* `nnuva -s` / `--summary` : Print non-interactive rounded-box Quality Summary & NQI 0–6 histogram card and exit.
+* `nnuva --json` : Output structured JSON without ANSI escape codes.
+* `nnuva -f QUERY` : Filter media paths with exact match + Levenshtein fuzzy fallback.
+* `nnuva -p` / `--paths` : Emit matching absolute file paths, one per line (skips analysis).
+* `nnuva --wide-ambiguous` / `--theme {dark,light}` : Optional CJK double-width terminal compatibility and manual theme override (auto-detected via OSC 11 / `NCRUSH_THEME` / `COLORFGBG` by default).
 
 
 

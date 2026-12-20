@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [6.2.0] - 2026-12-20
+
+### Added
+- **Full `ncrush` v1.3.0 Terminal UI/UX Integration (`nnuva.py`)**: Upgraded the `nnuva` CLI to the fleet-wide `ncrush` zero-dependency interactive TUI/CLI standard matching `dockver`, `mdamn`, and `nbom`:
+  - **Progressive `L0 → L1 → L2` Drill-Down**:
+    - **L0 Overview**: Adaptive rounded-box grid with collapsible media folders (`▸`/`▾`) + `├─`/`└─` tree children, `❯ ` 2-cell selection gutter, live `/` substring filter, `s` sort cycle (`Name` / `Size ↓` / `NQI ↑` / `NQI ↓`), `e` fold/expand all, anchored `[a] Quality Summary & NQI Breakdown` and `[c] Cache & Library Hygiene` action bars, and a 2-row hover context preview strip.
+    - **L1 Focus Views**: Focused Folder View (with `..` back row at index 0), Focused File Inspector (full video/audio/subtitle/NQI telemetry + inline raw `ffprobe` streams toggle + shell-ready path preview), Quality Summary card (NQI 0–6 histogram + 1-key quick filters), and Cache & Library Hygiene card.
+    - **L2 Safe Action Checkpoints**: Focused confirmation cards (`[ Yes, Execute (y) ]  [ No, Cancel (n) ]  [ Toggle Info (i) ]`) guarding live `ffprobe` re-probe, stale cache pruning, and cache clearing.
+  - **Automatic Light & Dark Terminal Adaptation**: 3-layer background probe (`NCRUSH_THEME` → `tmux`/`screen`-safe OSC 11 → `COLORFGBG`) with native `\033[39m` foreground and adaptive dark/light NQI palette.
+  - **Live Braille Progress Spinners**: 10-frame Braille spinner (`⠋..⠏`) with 10-cell percentage bar and active folder phase on TTYs; zero spinner ANSI noise when piped or in `--json` / `-p` modes.
+  - **Border-Toned Breathing `⬡`/`⬢` Signature**: Embedded in `╰──...─⬡─╯`, pulsing subtly at border luminance via surgical 1-cell cursor updates with automatic 256-color fallback (`Terminal.app` safe) and `NCRUSH_WIDE_AMBIGUOUS` / `--wide-ambiguous` CJK support.
+  - **Clean Non-Interactive Modes**: `-l`/`--list` (and auto-piped stdout) prints the rounded-box table (`--expand`/`--full` expands all folders), `-s`/`--summary` prints the rounded-box Quality Summary & NQI histogram card (preserving full cron compatibility), `-i`/`--info` renders a boxed System Info card, and `--json` emits structured JSON.
+- **100% `nclear` VISIBILITY Compliance**: All new `ncrush` functions and updated handlers carry full 7-tag plain-text IPO contracts, `# Step N:` walkthrough headers, and justified exception comments.
+
+---
+
 ## [6.1.0] - 2026-12-19
 
 ### Changed

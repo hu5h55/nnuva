@@ -12,6 +12,7 @@
 # ==============================================================================
 # CHANGELOG
 # ==============================================================================
+# v6.2.0 (2026-12-20) - UI/UX: Integrated full ncrush v1.3.0 Terminal UI/UX design system (matching dockver & mdamn) with interactive L0->L1->L2 drill-down, collapsible folders, 2-row hover preview, L1 file stream inspector, L1 quality summary & cache hygiene views, L2 safe action checkpoints, live Braille progress spinner, auto light/dark OSC 11 adaptation, -l/--list & -s/--summary rounded-box static modes, --json output, and border-toned breathing ⬡/⬢ signature.
 # v6.1.0 (2026-12-19) - DOCS/AUDIT: Upgraded nnuva CLI and nnuva-report package to nclear VISIBILITY audit-grade documentation contracts with zero behavioral changes.
 # v6.0.4 (2026-10-23) - UI/UX: Synchronized suite version with nnuva-report integrated footer kebab menu.
 # v6.0.3 (2026-10-23) - UI/UX: Synchronized suite version with nnuva-report system health modal and header layout.
@@ -37,39 +38,49 @@
 # [ PASTE HISTORICAL CHANGELOGS HERE ]
 # ==============================================================================
 """
-NNUVA (Nic's Nearly Universal Video Analyzer) Core CLI and Scoring Engine.
+NNUVA (Nic's Nearly Universal Video Analyzer) Core CLI, Scoring Engine, and ncrush TUI.
 
 Purpose:
   Discover local video files across target paths, extract stream/container
   metadata via ffprobe (with optional persistent JSON caching), compute the
-  0-6 NNUVA Quality Index (NQI), and render either a distribution summary,
-  an ANSI N-tier directory tree table, a flat sorted table, or newline-
-  delimited paths for shell piping.
+  0-6 NNUVA Quality Index (NQI), and present results through the zero-
+  dependency ncrush v1.3.0 Terminal UI/UX system (matching dockver and mdamn):
+  interactive L0 -> L1 -> L2 progressive drill-down on TTYs, non-interactive
+  rounded-box list (-l/--list or piped stdout), rounded-box quality summary
+  (-s/--summary), structured JSON (--json), or newline-delimited paths (-p).
 
 Architecture & Data Flow:
-  CLI args (main) -> path discovery (os.walk/glob + sample filtering) ->
-  optional exact/fuzzy --find filter -> ThreadPoolExecutor(analyze_file) ->
-  CacheManager lookup or ffprobe subprocess -> parse_ffprobe_data() +
-  NQI.calculate() -> render_summary() or build_and_yield_tree() table output.
+  CLI args (main) -> apply_ncrush_theme() (OSC 11 / NCRUSH_THEME / COLORFGBG) ->
+  run_with_spinner(collect_media_telemetry) [path discovery + --find filter +
+  ThreadPoolExecutor(analyze_file) -> CacheManager or ffprobe subprocess ->
+  parse_ffprobe_data() + NQI.calculate()] -> dispatch to --json, -s/--summary
+  (render_summary_view), -l/--list or piped (render_overview_card static), or
+  interactive ncrush TUI loop (run_interactive).
 
 External Dependencies & Touchpoints:
-  - Python 3 standard library only (zero third-party packages).
+  - Python 3 standard library only (zero third-party packages; uses termios,
+    tty, select, shutil, signal, threading, unicodedata, math).
   - External binary: ffprobe (from FFmpeg) invoked read-only with a 15s
     per-file timeout; optional adjacent install.sh via bash for --install /
     --uninstall.
-  - Persistent state (only when installed or --cache is passed):
-    ~/.nnuva/homebase.json and ~/.nnuva/ffprobe_cache.json.
+  - Persistent state (only when installed, --cache, --prune, --clear-cache,
+    or confirmed via L2 Action Checkpoint): ~/.nnuva/homebase.json and
+    ~/.nnuva/ffprobe_cache.json.
 
 Security & Trust Boundaries:
   - Read-only against media libraries; never modifies or deletes media files.
   - Passes media file paths as argv list elements to subprocess.run (no shell
     interpolation) to prevent command injection from arbitrary filenames.
   - Standalone mode defaults to in-memory caching (zero disk writes unless
-    installed, --cache, --prune, --clear-cache, --install, or --uninstall).
+    installed, --cache, --prune, --clear-cache, --install, --uninstall, or
+    explicitly confirmed in an L2 Action Checkpoint).
+  - Interactive mode saves and restores termios attributes and exits the
+    alternate screen buffer cleanly on q, Ctrl+C, SIGINT, and SIGTERM.
 
 Exit Codes:
-  - 0: Scan, path emission, info, prune, cache clear, install, or uninstall
-    completed cleanly.
+  - 0: Scan, interactive TUI session, -l list, -s summary, --json, -p paths,
+    -i info, --prune, --clear-cache, --install, or --uninstall completed
+    cleanly.
   - 1 / non-zero message exit: Missing ffprobe, no matching media files,
     user abort (Ctrl+C), or failed uninstallation.
 """
@@ -83,7 +94,13 @@ import math
 import argparse
 import unicodedata
 import re
+import select
+import signal
+import termios
+import textwrap
 import threading
+import time
+import tty
 import uuid
 import datetime
 from pathlib import Path
@@ -92,29 +109,70 @@ from collections import defaultdict
 from typing import Optional, Dict, Any, Generator
 
 # ==============================================================================
-# CONFIGURATION
+# CONFIGURATION & NCRUSH v1.3.0 ENGINE
 # ==============================================================================
-VERSION = "6.1.0"
+VERSION = "6.2.0"
 CACHE_VERSION = 4
 
 SUPPORTED_EXTS = {'.mkv', '.mp4', '.avi', '.ts', '.mov', '.webm', '.flv', '.m4v'}
 MAX_THREADS = min(16, (os.cpu_count() or 4) * 2)
 
+THEME_DARK = {
+    'RED':       '\033[38;5;203m',
+    'ORANGE':    '\033[38;5;208m',
+    'GREEN':     '\033[38;5;150m',
+    'YELLOW':    '\033[38;5;221m',
+    'BLUE':      '\033[38;5;111m',
+    'CYAN':      '\033[38;5;117m',
+    'MAGENTA':   '\033[38;5;183m',
+    'GRAY':      '\033[38;5;245m',
+    'DARK_GRAY': '\033[38;5;238m',
+    'WHITE':     '\033[39m',
+    'BG_SEL':    '\033[48;5;236m',
+    'SIG_LO':    28,
+    'SIG_HI':    78,
+}
+THEME_LIGHT = {
+    'RED':       '\033[38;5;160m',
+    'ORANGE':    '\033[38;5;166m',
+    'GREEN':     '\033[38;5;28m',
+    'YELLOW':    '\033[38;5;136m',
+    'BLUE':      '\033[38;5;25m',
+    'CYAN':      '\033[38;5;31m',
+    'MAGENTA':   '\033[38;5;127m',
+    'GRAY':      '\033[38;5;242m',
+    'DARK_GRAY': '\033[38;5;250m',
+    'WHITE':     '\033[39m',
+    'BG_SEL':    '\033[48;5;254m',
+    'SIG_LO':    232,
+    'SIG_HI':    168,
+}
+
+RED = ORANGE = GREEN = YELLOW = BLUE = CYAN = MAGENTA = GRAY = DARK_GRAY = WHITE = BG_SEL = ''
+SIG_LO, SIG_HI = 28, 78
+BOLD, DIM, RESET = '\033[1m', '\033[2m', '\033[0m'
+ANSI_RE = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
+SPINNER_FRAMES = ('⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏')
+WIDE_AMBIGUOUS = os.environ.get('NCRUSH_WIDE_AMBIGUOUS', '').strip().lower() in ('1', 'true', 'yes')
+_ASCII_BOX_MAP = str.maketrans('╭╮╰╯│─├┤┬┴┼', '++++|-+++++')
+
+
 class Color:
-    """ANSI SGR terminal escape sequence palette for NNUVA CLI tables and status lines."""
+    """Adaptive ANSI SGR palette synchronized dynamically with ncrush dark/light theme."""
 
     RESET   = '\033[0m'
     BOLD    = '\033[1m'
     BLACK   = '\033[30m'
-    RED     = '\033[91m'
-    ORANGE  = '\033[38;5;208m'
-    GREEN   = '\033[92m'
-    YELLOW  = '\033[93m'
-    BLUE    = '\033[94m'
-    MAGENTA = '\033[95m'
-    CYAN    = '\033[96m'
-    GRAY    = '\033[90m'
-    WHITE   = '\033[97m'
+    RED     = THEME_DARK['RED']
+    ORANGE  = THEME_DARK['ORANGE']
+    GREEN   = THEME_DARK['GREEN']
+    YELLOW  = THEME_DARK['YELLOW']
+    BLUE    = THEME_DARK['BLUE']
+    MAGENTA = THEME_DARK['MAGENTA']
+    CYAN    = THEME_DARK['CYAN']
+    GRAY    = THEME_DARK['GRAY']
+    WHITE   = THEME_DARK['WHITE']
+
 
 # NQI 0-6 scale: 0 = useless, 1-3 = hexagon tier (low), 4-6 = star tier (high)
 NQI_INDICATORS = ['⬡⬡⬡', '⬢⬡⬡', '⬢⬢⬡', '⬢⬢⬢', '✪⬡⬡', '✪✪⬡', '✪✪✪']
@@ -128,6 +186,828 @@ EXPLANATIONS = {
 }
 
 _ANSI_ESCAPE = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
+
+
+def set_wide_ambiguous(enabled: bool) -> None:
+    """
+    Input:
+      - Parameters:
+          * enabled (bool): True to count Unicode East Asian Ambiguous ('A')
+            characters as 2 cells and switch box borders to 1-cell ASCII.
+      - External Sources: None (updates module global WIDE_AMBIGUOUS).
+
+    Objective:
+      Toggle CJK double-width ambiguous character compatibility mode so box
+      frames and progress bars remain aligned on terminals configured to
+      render East Asian Ambiguous glyphs as 2 cells wide.
+
+    Output:
+      - Return (None): Updates WIDE_AMBIGUOUS in place.
+      - Side Effects: Mutates module global WIDE_AMBIGUOUS.
+
+    Example Output:
+      None
+    """
+    global WIDE_AMBIGUOUS
+    WIDE_AMBIGUOUS = bool(enabled)
+
+
+def supports_truecolor() -> bool:
+    """
+    Input:
+      - Parameters: None.
+      - External Sources:
+          * Environment variables TERM_PROGRAM, TERM, and COLORTERM.
+
+    Objective:
+      Determine whether the active terminal emulator supports 24-bit RGB SGR
+      escape sequences (38;2;r;g;b). Return False on macOS Apple_Terminal or
+      dumb/unset terminals so ncrush_sig() cleanly falls back to the 256-color
+      grayscale ramp.
+
+    Output:
+      - Return (bool): True when 24-bit color is supported; False otherwise.
+      - Side Effects: Read-only environment variable lookups.
+
+    Example Output:
+      True
+    """
+    if os.environ.get('TERM_PROGRAM') == 'Apple_Terminal' or os.environ.get('TERM', '') in ('', 'dumb'):
+        return False
+    ct = os.environ.get('COLORTERM', '').lower()
+    if ct in ('truecolor', '24bit'):
+        return True
+    return os.environ.get('TERM_PROGRAM', '') in (
+        'iTerm.app', 'WezTerm', 'vscode', 'ghostty', 'Alacritty', 'kitty', 'Hyper',
+    )
+
+
+def _parse_osc11_lum(resp: str) -> Optional[float]:
+    """
+    Input:
+      - Parameters:
+          * resp (str): Raw ASCII response buffer read from terminal after an
+            OSC 11 background color query.
+      - External Sources: None (pure regex parsing).
+
+    Objective:
+      Extract hexadecimal RGB channel values (2-digit or 4-digit per channel)
+      from an OSC 11 reply ('rgb:RRRR/GGGG/BBBB') and compute perceived
+      relative luminance (Rec. 709) in the range [0.0, 1.0].
+
+    Output:
+      - Return (float | None): Perceived luminance between 0.0 (black) and
+        1.0 (white), or None if no valid rgb: payload is present.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      0.082
+    """
+    m = re.search(r'rgb:([0-9a-fA-F]+)/([0-9a-fA-F]+)/([0-9a-fA-F]+)', resp)
+    if not m:
+        return None
+    r, g, b = (int(ch, 16) / max(1, (16 ** len(ch)) - 1) for ch in m.groups())
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def detect_terminal_theme(timeout: float = 0.12) -> str:
+    """
+    Input:
+      - Parameters:
+          * timeout (float): Maximum seconds to wait for an OSC 11 reply on
+            direct TTYs (default 0.12; capped to 0.04 inside tmux).
+      - External Sources:
+          * Environment variables NCRUSH_THEME, TERM, STY, TMUX, COLORFGBG.
+          * Controlling TTY (/dev/tty or sys.stdin/sys.stderr) for transient
+            non-blocking OSC 11 query with termios restoration.
+
+    Objective:
+      Auto-detect whether the user's terminal uses a light or dark background
+      without requiring a manual theme selector. Follow the 3-layer ncrush
+      probe: (1) instant NCRUSH_THEME override, (2) fast non-blocking OSC 11
+      query (capped to 40ms in tmux, skipped under bare GNU screen), and
+      (3) COLORFGBG fallback, defaulting safely to 'dark'.
+
+    Output:
+      - Return (str): Either 'light' or 'dark'.
+      - Side Effects: Temporarily toggles terminal ECHO/ICANON and writes
+        OSC 11 probe sequence to stderr or /dev/tty, always restoring prior
+        termios state in finally.
+
+    Example Output:
+      "dark"
+    """
+    # Step 1: Check explicit NCRUSH_THEME override first (0ms)
+    forced = os.environ.get('NCRUSH_THEME', '').strip().lower()
+    if forced in ('dark', 'light'):
+        return forced
+
+    # Step 2: Run fast non-blocking OSC 11 query when TTY is safe (tmux/screen aware)
+    term = os.environ.get('TERM', '')
+    in_screen = bool(os.environ.get('STY')) or term.startswith('screen')
+    in_tmux = bool(os.environ.get('TMUX'))
+    eff_timeout = min(timeout, 0.04) if in_tmux else timeout
+
+    if term not in ('', 'dumb') and not (in_screen and not in_tmux):
+        in_fd = out_fd = None
+        close_fd = False
+        try:
+            if sys.stdin.isatty() and sys.stderr.isatty():
+                in_fd, out_fd = sys.stdin.fileno(), sys.stderr.fileno()
+            else:
+                in_fd = out_fd = os.open('/dev/tty', os.O_RDWR | os.O_NOCTTY)
+                close_fd = True
+        except OSError:
+            in_fd = None
+
+        if in_fd is not None:
+            old = None
+            try:
+                old = termios.tcgetattr(in_fd)
+                new = termios.tcgetattr(in_fd)
+                new[3] &= ~(termios.ECHO | termios.ICANON)
+                new[6][termios.VMIN] = 0
+                new[6][termios.VTIME] = 0
+                termios.tcsetattr(in_fd, termios.TCSANOW, new)
+                os.write(out_fd, b'\033]11;?\007')
+                buf = bytearray()
+                deadline = time.monotonic() + eff_timeout
+                while time.monotonic() < deadline:
+                    rem = deadline - time.monotonic()
+                    if not select.select([in_fd], [], [], min(0.02, max(0.001, rem)))[0]:
+                        if buf and (b'\007' in buf or b'\033\\' in buf):
+                            break
+                        continue
+                    chunk = os.read(in_fd, 256)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if b'\007' in buf or b'\033\\' in buf:
+                        break
+                lum = _parse_osc11_lum(buf.decode('ascii', errors='ignore'))
+                if lum is not None:
+                    return 'light' if lum >= 0.5 else 'dark'
+            except Exception:
+                # Fail-open on unsupported TTY or interrupted OSC 11 read: fall through to COLORFGBG/dark default.
+                pass
+            finally:
+                if old is not None:
+                    try:
+                        termios.tcsetattr(in_fd, termios.TCSANOW, old)
+                    except Exception:
+                        # Fail-open on termios restore error during TTY teardown.
+                        pass
+                if close_fd:
+                    try:
+                        os.close(in_fd)
+                    except OSError:
+                        pass
+
+    # Step 3: Fall back to COLORFGBG background index, defaulting to 'dark'
+    fgbg = os.environ.get('COLORFGBG', '')
+    if ';' in fgbg:
+        try:
+            bg = int(fgbg.rsplit(';', 1)[-1])
+            if bg in (7, 15) or (244 <= bg <= 255):
+                return 'light'
+        except ValueError:
+            pass
+    return 'dark'
+
+
+def apply_ncrush_theme(mode: Optional[str] = None) -> str:
+    """
+    Input:
+      - Parameters:
+          * mode (str | None): Explicit 'dark' or 'light' theme name, or None
+            to auto-detect via detect_terminal_theme().
+      - External Sources:
+          * Module theme palettes THEME_DARK, THEME_LIGHT.
+          * Terminal background probe via detect_terminal_theme() when mode is
+            None.
+
+    Objective:
+      Bind all module-level ncrush ANSI color globals, signature pulse bounds
+      (SIG_LO, SIG_HI), Color class attributes, and NQI_COLORS to the chosen
+      light or dark palette so every UI component adapts seamlessly at runtime.
+
+    Output:
+      - Return (str): Active theme mode ('dark' or 'light').
+      - Side Effects: Mutates module palette globals, Color class attributes,
+        and NQI_COLORS in place.
+
+    Example Output:
+      "dark"
+    """
+    global RED, ORANGE, GREEN, YELLOW, BLUE, CYAN, MAGENTA, GRAY, DARK_GRAY, WHITE, BG_SEL, SIG_LO, SIG_HI, NQI_COLORS
+    chosen = mode if mode in ('dark', 'light') else detect_terminal_theme()
+    pal = THEME_LIGHT if chosen == 'light' else THEME_DARK
+    RED, ORANGE, GREEN, YELLOW = pal['RED'], pal['ORANGE'], pal['GREEN'], pal['YELLOW']
+    BLUE, CYAN, MAGENTA = pal['BLUE'], pal['CYAN'], pal['MAGENTA']
+    GRAY, DARK_GRAY, WHITE, BG_SEL = pal['GRAY'], pal['DARK_GRAY'], pal['WHITE'], pal['BG_SEL']
+    SIG_LO, SIG_HI = pal['SIG_LO'], pal['SIG_HI']
+
+    Color.RED, Color.ORANGE, Color.GREEN, Color.YELLOW = RED, ORANGE, GREEN, YELLOW
+    Color.BLUE, Color.MAGENTA, Color.CYAN = BLUE, MAGENTA, CYAN
+    Color.GRAY, Color.WHITE = GRAY, WHITE
+    NQI_COLORS = [GRAY, RED, ORANGE, YELLOW, GREEN, CYAN, f'{WHITE}{BOLD}']
+    return chosen
+
+
+apply_ncrush_theme('dark')
+
+
+def char_width(ch: str) -> int:
+    """
+    Input:
+      - Parameters:
+          * ch (str): Single Unicode character to measure.
+      - External Sources:
+          * Module flag WIDE_AMBIGUOUS and Python unicodedata tables.
+
+    Objective:
+      Return the exact terminal cell width (0, 1, or 2) of a single Unicode
+      character, respecting zero-width combining marks, East Asian Wide and
+      Fullwidth characters, and optional double-width Ambiguous mode.
+
+    Output:
+      - Return (int): 0 for combining marks, 2 for wide/fullwidth (or
+        ambiguous when WIDE_AMBIGUOUS is True), 1 otherwise.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      1
+    """
+    if unicodedata.combining(ch):
+        return 0
+    ea = unicodedata.east_asian_width(ch)
+    return 2 if (ea in ('W', 'F') or (WIDE_AMBIGUOUS and ea == 'A')) else 1
+
+
+def row_prefix(selected: bool, interactive: bool = True) -> str:
+    """
+    Input:
+      - Parameters:
+          * selected (bool): True if the current row holds keyboard focus.
+          * interactive (bool): False in non-interactive list mode (omits the
+            2-cell selection gutter).
+      - External Sources:
+          * Module theme globals CYAN, BOLD, RESET.
+
+    Objective:
+      Produce the canonical strictly 2-cell ncrush selection gutter ('❯ ' for
+      selected rows, '  ' for unselected rows) in interactive mode, or '' in
+      static list mode, keeping column 0 flush across all rows.
+
+    Output:
+      - Return (str): Styled 2-cell selection prefix or empty string.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      "\x1b[38;5;117m\x1b[1m❯\x1b[0m "
+    """
+    if not interactive:
+        return ''
+    return f'{CYAN}{BOLD}❯{RESET} ' if selected else '  '
+
+
+def vis_len(s: str) -> int:
+    """
+    Input:
+      - Parameters:
+          * s (str): Plain or ANSI-styled string to measure.
+      - External Sources: None (uses ANSI_RE and char_width()).
+
+    Objective:
+      Compute the exact visible terminal cell width of s after stripping ANSI
+      escape sequences and summing East-Asian-aware character widths.
+
+    Output:
+      - Return (int): Non-negative visible column count.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      14
+    """
+    return sum(char_width(c) for c in ANSI_RE.sub('', s))
+
+
+def truncate_ansi(text: str, max_w: int) -> str:
+    """
+    Input:
+      - Parameters:
+          * text (str): Plain or ANSI-styled string to clip.
+          * max_w (int): Maximum allowed visible terminal cell width.
+      - External Sources:
+          * Module theme globals GRAY, RESET.
+
+    Objective:
+      Clip text to at most max_w visible terminal cells while preserving ANSI
+      color codes intact, appending a muted '..' ellipsis when max_w >= 4 and
+      always closing styling cleanly.
+
+    Output:
+      - Return (str): Original text if vis_len(text) <= max_w, otherwise an
+        ANSI-safe truncated string of visible width <= max_w.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      "Planet.Earth.II.."
+    """
+    if max_w <= 0:
+        return ''
+    if vis_len(text) <= max_w:
+        return text
+    limit = max(0, max_w - 2) if max_w >= 4 else max_w
+    out, vis, pos, done = [], 0, 0, False
+    for m in ANSI_RE.finditer(text):
+        for ch in text[pos:m.start()]:
+            cw = char_width(ch)
+            if vis + cw > limit:
+                done = True
+                break
+            out.append(ch)
+            vis += cw
+        if done:
+            break
+        out.append(m.group(0))
+        pos = m.end()
+    if not done:
+        for ch in text[pos:]:
+            cw = char_width(ch)
+            if vis + cw > limit:
+                break
+            out.append(ch)
+            vis += cw
+    return ''.join(out) + (f'{GRAY}..{RESET}' if max_w >= 4 else RESET)
+
+
+def pad_cell(s: str, width: int, align: str = 'left', bg: str = '') -> str:
+    """
+    Input:
+      - Parameters:
+          * s (str): Cell text (may contain ANSI SGR codes).
+          * width (int): Exact target cell width in terminal columns.
+          * align (str): Alignment mode ('left', 'right', or 'center').
+          * bg (str): Optional row-highlight background escape (BG_SEL) kept
+            continuous across embedded RESET codes.
+      - External Sources:
+          * Module constant RESET.
+
+    Objective:
+      Truncate s if wider than width, re-inject bg after any internal RESET so
+      full-row selection bars never show background gaps, and pad with spaces
+      to achieve an exact visible cell width of width.
+
+    Output:
+      - Return (str): Exact-width padded ANSI cell string.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      "  12.4GB"
+    """
+    if vis_len(s) > width:
+        s = truncate_ansi(s, width)
+    pad = max(0, width - vis_len(s))
+    if bg:
+        s = s.replace(RESET, RESET + bg)
+    if align == 'right':
+        return f'{bg}{" " * pad}{s}{RESET if bg else ""}'
+    if align == 'center':
+        lp = pad // 2
+        return f'{bg}{" " * lp}{s}{" " * (pad - lp)}{RESET if bg else ""}'
+    return f'{bg}{s}{" " * pad}{RESET if bg else ""}'
+
+
+def ncrush_sig(t: Optional[float] = None, animated: bool = True, truecolor: Optional[bool] = None) -> str:
+    """
+    Input:
+      - Parameters:
+          * t (float | None): Optional phase angle override (defaults to
+            -time.monotonic() * 3.0 matching the ~2.1s nhex.c cycle).
+          * animated (bool): True for border-toned breathing ⬡/⬢ pulse in
+            interactive mode; False for dim static ⬡ in non-interactive mode.
+          * truecolor (bool | None): Optional override for 24-bit vs 256-color
+            grayscale output (auto-detected via supports_truecolor() if None).
+      - External Sources:
+          * Monotonic clock time.monotonic() and module globals DARK_GRAY,
+            SIG_LO, SIG_HI, RESET.
+
+    Objective:
+      Render the signature ncrush bottom-right ⬡/⬢ marker constrained strictly
+      within border-line luminance bounds (SIG_LO..SIG_HI) using a sigmoid
+      pulse curve, falling back automatically to the 256-color grayscale cube
+      (232..255) on macOS Terminal.app and 256-color-only TTYs.
+
+    Output:
+      - Return (str): Single visible-cell ANSI-styled ⬡ or ⬢ glyph.
+      - Side Effects: None (pure function of time and theme globals).
+
+    Example Output:
+      "\x1b[38;5;238m⬡\x1b[0m"
+    """
+    if not animated:
+        return f'{DARK_GRAY}⬡{RESET}'
+    if t is None:
+        t = -time.monotonic() * 3.0
+    s = math.sin(t)
+    v = max(0, min(255, int(SIG_LO + (SIG_HI - SIG_LO) / (1.0 + math.exp(-5.0 * s)))))
+    glyph = '⬢' if s > 0 else '⬡'
+    use_tc = supports_truecolor() if truecolor is None else truecolor
+    if use_tc:
+        return f'\033[38;2;{v};{v};{v}m{glyph}{RESET}'
+    idx = 232 + max(0, min(23, int(round((v - 8) / 10.0))))
+    return f'\033[38;5;{idx}m{glyph}{RESET}'
+
+
+def render_junction_line(
+    top_widths: list,
+    bot_widths: list,
+    left_ch: str,
+    right_ch: str,
+    fill_ch: str = '─',
+    col: Optional[str] = None,
+    indent: str = '  ',
+    sig: bool = False,
+    sig_animated: bool = False,
+) -> str:
+    """
+    Input:
+      - Parameters:
+          * top_widths (list[int]): Column widths of the row above (yields ┴).
+          * bot_widths (list[int]): Column widths of the row below (yields ┬).
+          * left_ch (str): Left border glyph (e.g., '╭', '├', '╰').
+          * right_ch (str): Right border glyph (e.g., '╮', '┤', '╯').
+          * fill_ch (str): Horizontal fill glyph (default '─').
+          * col (str | None): Border color ANSI escape (defaults to runtime
+            DARK_GRAY).
+          * indent (str): Leading indentation spaces (default '  ').
+          * sig (bool): Embed the bottom-right ncrush ⬡/⬢ signature at [-2].
+          * sig_animated (bool): Animate the embedded signature when True.
+      - External Sources:
+          * Module theme globals DARK_GRAY, RESET, WIDE_AMBIGUOUS.
+
+    Objective:
+      Construct an exact-width horizontal rule or table divider placing ┼, ┴,
+      or ┬ junctions precisely where column dividers meet above and below,
+      auto-translating to 1-cell ASCII borders when WIDE_AMBIGUOUS is active.
+
+    Output:
+      - Return (str): Exact-width ANSI-styled horizontal box border line.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      "  ╰──────────────────────────────────────────────────────────────────────────⬡─╯"
+    """
+    if col is None:
+        col = DARK_GRAY
+    if WIDE_AMBIGUOUS:
+        left_ch = left_ch.translate(_ASCII_BOX_MAP)
+        right_ch = right_ch.translate(_ASCII_BOX_MAP)
+        fill_ch = fill_ch.translate(_ASCII_BOX_MAP)
+    top_cuts, pos = set(), 0
+    for w in top_widths[:-1]:
+        pos += w + 2
+        top_cuts.add(pos)
+        pos += 1
+    bot_cuts, pos = set(), 0
+    for w in bot_widths[:-1]:
+        pos += w + 2
+        bot_cuts.add(pos)
+        pos += 1
+
+    ref = top_widths if top_widths else bot_widths
+    total_inner = sum(ref) + 2 * len(ref) + max(0, len(ref) - 1)
+    ch_cr, ch_up, ch_dn = ('+', '+', '+') if WIDE_AMBIGUOUS else ('┼', '┴', '┬')
+    chars = []
+    for i in range(total_inner):
+        in_t, in_b = i in top_cuts, i in bot_cuts
+        chars.append(ch_cr if (in_t and in_b) else ch_up if in_t else ch_dn if in_b else fill_ch)
+
+    if sig and len(chars) >= 3 and chars[-2] == fill_ch:
+        body = f'{"".join(chars[:-2])}{RESET}{ncrush_sig(animated=sig_animated)}{col}{chars[-1]}'
+    else:
+        body = ''.join(chars)
+    return f'{indent}{col}{left_ch}{body}{right_ch}{RESET}'
+
+
+def render_full_span_row(text: str, total_inner_w: int, col: Optional[str] = None, indent: str = '  ', bg: str = '') -> str:
+    """
+    Input:
+      - Parameters:
+          * text (str): Content rendered across the full inner width of a box.
+          * total_inner_w (int): Exact inner width between left and right
+            outer border glyphs.
+          * col (str | None): Border color ANSI escape (defaults to DARK_GRAY).
+          * indent (str): Leading indentation spaces (default '  ').
+          * bg (str): Optional row-highlight background escape (BG_SEL).
+      - External Sources:
+          * Module theme globals DARK_GRAY, RESET, WIDE_AMBIGUOUS.
+
+    Objective:
+      Render a single full-width boxed row padded to exact interior width
+      (total_inner_w - 2 plus 1-space inner margins) so banners, anchored
+      action bars, preview strips, and L1/L2 focus rows align flush with every
+      grid border.
+
+    Output:
+      - Return (str): Exact-width ANSI-styled full-span box row.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      "  │ NNUVA — /mnt/media · 42 files · 312.4GB                                   │"
+    """
+    if col is None:
+        col = DARK_GRAY
+    vbar = '|' if WIDE_AMBIGUOUS else '│'
+    padded = pad_cell(text, max(0, total_inner_w - 2), 'left', bg=bg)
+    return f'{indent}{col}{vbar}{RESET}{bg} {padded} {RESET if bg else ""}{col}{vbar}{RESET}'
+
+
+def render_grid_row(
+    cells: list,
+    widths: list,
+    aligns: Optional[list] = None,
+    col: Optional[str] = None,
+    indent: str = '  ',
+    selected: bool = False,
+) -> str:
+    """
+    Input:
+      - Parameters:
+          * cells (list[str]): Ordered cell strings for each table column.
+          * widths (list[int]): Target visible widths for each column.
+          * aligns (list[str] | None): Per-column alignment ('left'/'right'/
+            'center'; defaults to all 'left').
+          * col (str | None): Border/divider ANSI color (defaults to DARK_GRAY).
+          * indent (str): Leading indentation spaces (default '  ').
+          * selected (bool): When True, highlights the entire row with BG_SEL.
+      - External Sources:
+          * Module theme globals DARK_GRAY, BG_SEL, RESET, WIDE_AMBIGUOUS.
+
+    Objective:
+      Format a multi-column rounded-box table row with exact cell padding and
+      continuous BG_SEL highlight across internal column dividers when
+      selected.
+
+    Output:
+      - Return (str): Exact-width ANSI-styled multi-column table row.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      "  │ ▸ Planet.Earth/ (25)       │  0.3TB │ 21h 41m │ 4K    │ HEVC  │ HDR10     │ ⬢⬢⬢ Acceptable │"
+    """
+    if col is None:
+        col = DARK_GRAY
+    vbar = '|' if WIDE_AMBIGUOUS else '│'
+    aligns = aligns or ['left'] * len(cells)
+    bg = BG_SEL if selected else ''
+    sep = f'{RESET}{bg}{col}{vbar}{RESET}{bg}' if selected else f'{col}{vbar}{RESET}'
+    inner = sep.join(f'{bg} {pad_cell(c, w, al, bg=bg)} {RESET if bg else ""}' for c, w, al in zip(cells, widths, aligns))
+    return f'{indent}{col}{vbar}{RESET}{inner}{col}{vbar}{RESET}'
+
+
+def find_ncrush_marker(visible_lines: list) -> Optional[tuple]:
+    """
+    Input:
+      - Parameters:
+          * visible_lines (list[str]): Currently rendered screen rows in top-
+            to-bottom order.
+      - External Sources: None (uses ANSI_RE and char_width()).
+
+    Objective:
+      Locate the 1-based terminal (row, col) coordinates of the bottom-most
+      visible ⬡/⬢ border signature marker so read_key_pulsed() can pulse that
+      single cell in place without redrawing the frame.
+
+    Output:
+      - Return (tuple[int, int] | None): 1-based (row, col) position, or None
+        if no marker is visible in the current viewport slice.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      (24, 98)
+    """
+    for r_idx in range(len(visible_lines) - 1, -1, -1):
+        plain = ANSI_RE.sub('', visible_lines[r_idx])
+        for ch in ('⬡', '⬢'):
+            pos = plain.rfind(ch)
+            if pos != -1:
+                return (r_idx + 1, sum(char_width(c) for c in plain[:pos]) + 1)
+    return None
+
+
+def _parse_key_from_fd(fd: int) -> str:
+    """
+    Input:
+      - Parameters:
+          * fd (int): Open raw-mode stdin file descriptor ready for reading.
+      - External Sources:
+          * Raw byte reads from fd via os.read() and select.select().
+
+    Objective:
+      Decode a single keystroke or ANSI escape sequence (arrows, PgUp/PgDn,
+      Esc, Enter, Space, Backspace, Ctrl+C, or printable UTF-8 character) from
+      raw terminal input.
+
+    Output:
+      - Return (str): Canonical key token ('UP', 'DOWN', 'LEFT', 'RIGHT',
+        'PGUP', 'PGDN', 'ESC', 'ENTER', 'SPACE', 'BACKSPACE', 'CTRL_C', or
+        single character string).
+      - Side Effects: Consumes 1 to 4 bytes from fd.
+
+    Example Output:
+      "DOWN"
+    """
+    ch = os.read(fd, 1).decode('utf-8', errors='ignore')
+    if ch == '\x1b':
+        if select.select([fd], [], [], 0.04)[0]:
+            ch2 = os.read(fd, 1).decode('utf-8', errors='ignore')
+            if ch2 in ('[', 'O') and select.select([fd], [], [], 0.04)[0]:
+                ch3 = os.read(fd, 1).decode('utf-8', errors='ignore')
+                if ch3 == 'A': return 'UP'
+                if ch3 == 'B': return 'DOWN'
+                if ch3 == 'C': return 'RIGHT'
+                if ch3 == 'D': return 'LEFT'
+                if ch3 in ('5', '6'):
+                    if select.select([fd], [], [], 0.02)[0]:
+                        os.read(fd, 1)
+                    return 'PGUP' if ch3 == '5' else 'PGDN'
+        return 'ESC'
+    if ch in ('\r', '\n'): return 'ENTER'
+    if ch == ' ': return 'SPACE'
+    if ch in ('\x7f', '\x08'): return 'BACKSPACE'
+    if ch == '\x03': return 'CTRL_C'
+    return ch
+
+
+def read_key_pulsed(timeout: float = 0.5, marker_pos: Optional[tuple] = None, term_size: Optional[tuple] = None) -> Optional[str]:
+    """
+    Input:
+      - Parameters:
+          * timeout (float): Maximum seconds to poll before returning None.
+          * marker_pos (tuple[int, int] | None): Optional 1-based (row, col)
+            of the bottom-right ncrush marker to animate in place.
+          * term_size (tuple[int, int] | None): Previous terminal dimensions
+            used to detect resize events immediately.
+      - External Sources:
+          * sys.stdin, sys.stdout, shutil.get_terminal_size(), time.monotonic().
+
+    Objective:
+      Wait for user keyboard input in 60ms slices (~16.6 fps) while pulsing
+      the single bottom-right ⬡/⬢ cell via CSI cursor positioning without
+      flickering or spawning background animation threads.
+
+    Output:
+      - Return (str | None): Decoded key token, 'RESIZE' on terminal size
+        change, or None when timeout expires.
+      - Side Effects: Writes 1-cell cursor-jump ANSI updates to sys.stdout;
+        reads from sys.stdin when input arrives.
+
+    Example Output:
+      "ENTER"
+    """
+    fd = sys.stdin.fileno()
+    deadline = time.monotonic() + timeout
+    tick = 0.06
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        rlist, _, _ = select.select([fd], [], [], min(tick, rem))
+        if rlist:
+            return _parse_key_from_fd(fd)
+        if term_size is not None and shutil.get_terminal_size(term_size) != term_size:
+            return 'RESIZE'
+        if marker_pos is not None:
+            r, c = marker_pos
+            sys.stdout.write(f'\033[{r};{c}H{ncrush_sig(animated=True)}')
+            sys.stdout.flush()
+
+
+def run_with_spinner(
+    label: str,
+    fn,
+    *args,
+    color: Optional[str] = None,
+    clear_screen: bool = False,
+    enabled: bool = True,
+    progress: bool = False,
+    **kwargs,
+):
+    """
+    Input:
+      - Parameters:
+          * label (str): Short action label shown next to the Braille spinner.
+          * fn (callable): Blocking task executed in a daemon worker thread.
+          * *args: Positional arguments forwarded to fn.
+          * color (str | None): Spinner and bar ANSI color (defaults to CYAN).
+          * clear_screen (bool): True when running inside the interactive alt
+            screen buffer; False for single-line inline TTY progress.
+          * enabled (bool): Disable spinner output explicitly when False.
+          * progress (bool): When True, inject on_progress(pct, detail, done,
+            total) callback into fn kwargs for live percentage/phase updates.
+          * **kwargs: Keyword arguments forwarded to fn.
+      - External Sources:
+          * sys.stdout TTY status and shutil.get_terminal_size().
+
+    Objective:
+      Execute a blocking scan or probe task while rendering a smooth 10-frame
+      Braille spinner (⠋..⠏) with optional 10-cell progress bar, percentage,
+      and active phase label on interactive TTYs. Emit zero spinner bytes when
+      stdout is piped or enabled is False, and re-raise any worker exception
+      faithfully after restoring cursor visibility.
+
+    Output:
+      - Return (Any): Exact return value produced by fn(*args, **kwargs).
+      - Side Effects: Spawns a daemon thread and writes/clears live spinner
+        lines on sys.stdout when running on a TTY.
+
+    Example Output:
+      {'root_label': '/mnt/media', 'files': [...], 'scanned_at': '22:15:04'}
+    """
+    # Step 1: Bypass animation cleanly when disabled or stdout is non-TTY
+    if not enabled or not sys.stdout.isatty():
+        return fn(*args, **kwargs)
+    if color is None:
+        color = CYAN
+
+    # Step 2: Launch worker thread with thread-safe progress callback bridge
+    state = {'pct': None, 'detail': ''}
+    state_lock = threading.Lock()
+    result, err = [None], [None]
+    finished = threading.Event()
+
+    def _report(pct=None, detail=None, done=None, total=None):
+        """Input: progress metrics -> Objective: thread-safely update spinner state -> Output: None."""
+        with state_lock:
+            if done is not None and total:
+                pct = int(round((done / total) * 100))
+            if pct is not None:
+                state['pct'] = max(0, min(100, int(pct)))
+            if detail is not None:
+                state['detail'] = str(detail)
+
+    call_kwargs = dict(kwargs)
+    if progress:
+        call_kwargs['on_progress'] = _report
+
+    def _worker():
+        """Input: closure fn/args -> Objective: execute task and capture return or exception -> Output: None."""
+        try:
+            result[0] = fn(*args, **call_kwargs)
+        except BaseException as exc:
+            # Fail-closed propagation: capture any exception (including KeyboardInterrupt) and re-raise on main thread after TTY cleanup.
+            err[0] = exc
+        finally:
+            finished.set()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+
+    # Step 3: Animate 10-frame Braille spinner + percentage bar until worker finishes
+    if clear_screen:
+        sys.stdout.write('\033[H\033[J')
+    else:
+        sys.stdout.write('\033[?25l')
+
+    idx = 0
+    try:
+        while True:
+            frame = SPINNER_FRAMES[idx % len(SPINNER_FRAMES)]
+            with state_lock:
+                cur_pct = state['pct']
+                cur_detail = state['detail']
+            cols = shutil.get_terminal_size((80, 24)).columns
+            bar_part = ''
+            if cur_pct is not None:
+                if cols >= 72:
+                    filled = int(round((cur_pct / 100.0) * 10))
+                    bf, be = ('#', '-') if WIDE_AMBIGUOUS else ('█', '░')
+                    bar_part = f'  {color}{bf * filled}{DARK_GRAY}{be * (10 - filled)}{RESET} {WHITE}{cur_pct:3d}%{RESET}'
+                else:
+                    bar_part = f'  {WHITE}{cur_pct:3d}%{RESET}'
+            dot = '.' if WIDE_AMBIGUOUS else '·'
+            detail_part = f'  {GRAY}{dot} {cur_detail}{RESET}' if cur_detail else ''
+            if clear_screen:
+                raw_line = f'  {color}{BOLD}{frame} {label}{RESET}{bar_part}{detail_part}'
+                sys.stdout.write(f'\033[2;1H\033[2K{truncate_ansi(raw_line, max(20, cols - 1))}')
+            else:
+                raw_line = f'  {color}{BOLD}{frame}{RESET} {label}{bar_part}{detail_part}'
+                sys.stdout.write(f'\r\033[2K{truncate_ansi(raw_line, max(20, cols - 1))}')
+            sys.stdout.flush()
+            if finished.wait(0.08):
+                break
+            idx += 1
+    finally:
+        if not clear_screen:
+            sys.stdout.write('\033[2K\r\033[?25h')
+            sys.stdout.flush()
+
+    # Step 4: Re-raise any worker failure or return computed result
+    if err[0] is not None:
+        raise err[0]
+    return result[0]
 
 # ==============================================================================
 # HOMEBASE & CACHING
@@ -268,17 +1148,23 @@ class HomebaseManager:
           #  Cached Files:  1842
           # ----------------------------------------
         """
-        print(f"\n{Color.CYAN}{Color.BOLD}⬢ NNUVA SYSTEM INFO ⬢{Color.RESET}")
-        print(f"{Color.GRAY}----------------------------------------{Color.RESET}")
-        print(f" {Color.BOLD}Version:{Color.RESET}       v{VERSION}")
-        print(f" {Color.BOLD}Binary:{Color.RESET}        {exe_path}")
-        print(f" {Color.BOLD}Instance ID:{Color.RESET}   {self.data.get('instance_id', 'STANDALONE')}")
-        print(f" {Color.BOLD}Installed:{Color.RESET}     {self.data.get('installed_at', 'STANDALONE')[:10]}")
-        print(f" {Color.BOLD}Database Path:{Color.RESET} {self.dir.absolute()}")
         cache_size = format_size(cache_filepath.stat().st_size) if cache_filepath.exists() else "0B"
-        print(f" {Color.BOLD}Cache Size:{Color.RESET}    {cache_size}")
-        print(f" {Color.BOLD}Cached Files:{Color.RESET}  {cached_files_count}")
-        print(f"{Color.GRAY}----------------------------------------{Color.RESET}\n")
+        tcols = shutil.get_terminal_size((84, 24)).columns
+        inner_w = max(62, min(88, tcols - 6))
+        lines = [
+            render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, '  '),
+            render_full_span_row(f'{CYAN}{BOLD}NNUVA SYSTEM INFO{RESET}  {GRAY}— v{VERSION} (ncrush v1.3.0){RESET}', inner_w, DARK_GRAY, '  '),
+            render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, '  '),
+            render_full_span_row(f'  {GRAY}Version:      {RESET}{WHITE}v{VERSION}{RESET}', inner_w, DARK_GRAY, '  '),
+            render_full_span_row(f'  {GRAY}Binary:       {RESET}{WHITE}{exe_path}{RESET}', inner_w, DARK_GRAY, '  '),
+            render_full_span_row(f'  {GRAY}Instance ID:  {RESET}{WHITE}{self.data.get("instance_id", "STANDALONE")}{RESET}', inner_w, DARK_GRAY, '  '),
+            render_full_span_row(f'  {GRAY}Installed:    {RESET}{WHITE}{self.data.get("installed_at", "STANDALONE")[:10]}{RESET}', inner_w, DARK_GRAY, '  '),
+            render_full_span_row(f'  {GRAY}Database Dir: {RESET}{WHITE}{self.dir.absolute()}{RESET}', inner_w, DARK_GRAY, '  '),
+            render_full_span_row(f'  {GRAY}Cache Size:   {RESET}{WHITE}{cache_size}{RESET}', inner_w, DARK_GRAY, '  '),
+            render_full_span_row(f'  {GRAY}Cached Files: {RESET}{WHITE}{cached_files_count:,}{RESET}', inner_w, DARK_GRAY, '  '),
+            render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, '  ', sig=True, sig_animated=False),
+        ]
+        print('\n' + '\n'.join(lines) + '\n')
         
     
 class CacheManager:
@@ -1742,6 +2628,1966 @@ def render_summary(results: list, top_sizes: dict, find_query: Optional[str] = N
     print(f'{sep}')
 
 # ==============================================================================
+# NCRUSH UI/UX LAYOUT, BADGES, TELEMETRY & PROGRESSIVE L0 -> L1 -> L2 SCREENS
+# ==============================================================================
+
+SORT_MODES = [
+    ('name', 'Name A-Z'),
+    ('size', 'Size ↓'),
+    ('nqi_asc', 'NQI ↑ (Worst)'),
+    ('nqi_desc', 'NQI ↓ (Best)'),
+]
+
+
+def compute_nnuva_layout(
+    term_cols: int,
+    extended: bool = False,
+    max_outer: int = 114,
+    min_outer: int = 84,
+    indent_w: int = 2,
+) -> dict:
+    """
+    Input:
+      - Parameters:
+          * term_cols (int): Live terminal width in columns.
+          * extended (bool): When True (-a/--all in wide list mode), include
+            BITRATE and AUDIO columns and widen max_outer up to 148.
+          * max_outer (int): Maximum box outer width in standard mode (114).
+          * min_outer (int): Minimum box outer width floor (84).
+          * indent_w (int): Left/right margin indent width (default 2).
+      - External Sources: None (pure geometry calculation).
+
+    Objective:
+      Derive exact column widths and total interior box width (inner_w) from
+      term_cols so every horizontal divider, junction line, grid row, and
+      full-span banner shares an identical outer width at every terminal size.
+
+    Output:
+      - Return (dict): Layout specification with keys 'headers' (list[str]),
+        'aligns' (list[str]), 'widths' (list[int]), and 'inner_w' (int).
+      - Side Effects: None (pure function).
+
+    Example Output:
+      {
+          'headers': ['FILE / FOLDER', 'SIZE', 'DUR', 'RES', 'VIDEO', 'HDR', 'NQI'],
+          'aligns': ['left', 'right', 'right', 'left', 'left', 'left', 'left'],
+          'widths': [34, 7, 7, 5, 5, 9, 14],
+          'inner_w': 101,
+      }
+    """
+    if extended and term_cols >= 120:
+        eff_max = max(max_outer, 148)
+        col_specs = [
+            ('FILE / FOLDER', 'left',  None, 20, 1.0),
+            ('SIZE',          'right', 7,    7,  0.0),
+            ('DUR',           'right', 7,    7,  0.0),
+            ('RES',           'left',  5,    5,  0.0),
+            ('VIDEO',         'left',  5,    5,  0.0),
+            ('BITRATE',       'right', 7,    7,  0.0),
+            ('AUDIO',         'left',  10,   10, 0.0),
+            ('HDR',           'left',  9,    9,  0.0),
+            ('NQI',           'left',  14,   14, 0.0),
+        ]
+    else:
+        eff_max = max_outer
+        col_specs = [
+            ('FILE / FOLDER', 'left',  None, 22, 1.0),
+            ('SIZE',          'right', 7,    7,  0.0),
+            ('DUR',           'right', 7,    7,  0.0),
+            ('RES',           'left',  5,    5,  0.0),
+            ('VIDEO',         'left',  5,    5,  0.0),
+            ('HDR',           'left',  9,    9,  0.0),
+            ('NQI',           'left',  14,   14, 0.0),
+        ]
+    n = len(col_specs)
+    target_outer = max(min_outer, min(eff_max, term_cols - indent_w * 2))
+    chrome = 2 + 2 * n + max(0, n - 1)
+    fixed_total = sum(s[2] for s in col_specs if s[2] is not None)
+    flex_w = max(col_specs[0][3], target_outer - chrome - fixed_total)
+    widths = [flex_w] + [s[2] for s in col_specs[1:]]
+    inner_w = sum(widths) + 2 * n + max(0, n - 1)
+    return {
+        'headers': [s[0] for s in col_specs],
+        'aligns':  [s[1] for s in col_specs],
+        'widths':  widths,
+        'inner_w': inner_w,
+    }
+
+
+def nqi_color(nqi_val: Any) -> str:
+    """
+    Input:
+      - Parameters:
+          * nqi_val (int | str): Numeric NQI score 0..6, 'ERR', or 'N/A'.
+      - External Sources:
+          * Module theme globals GRAY, RED, ORANGE, YELLOW, GREEN, CYAN,
+            WHITE, BOLD.
+
+    Objective:
+      Resolve the active dark/light-adapted ANSI color escape for an NQI
+      score tier, mapping 'ERR' to RED and non-numeric values to GRAY.
+
+    Output:
+      - Return (str): ANSI color prefix string.
+      - Side Effects: None (pure lookup against current theme globals).
+
+    Example Output:
+      "\x1b[38;5;150m"
+    """
+    if isinstance(nqi_val, str):
+        if nqi_val == 'ERR':
+            return RED
+        if not nqi_val.isdigit():
+            return GRAY
+        idx = int(nqi_val)
+    else:
+        idx = int(nqi_val)
+    palette = [GRAY, RED, ORANGE, YELLOW, GREEN, CYAN, f'{WHITE}{BOLD}']
+    return palette[max(0, min(6, idx))]
+
+
+def nqi_badge(nqi_val: Any, short: bool = False) -> str:
+    """
+    Input:
+      - Parameters:
+          * nqi_val (int | str): NQI score 0..6, 'ERR', or 'N/A'.
+          * short (bool): When True, omit the text label and return only the
+            3-glyph hexagon/star indicator.
+      - External Sources:
+          * Module constants NQI_INDICATORS, NQI_LABELS and theme globals.
+
+    Objective:
+      Format a theme-adapted NQI badge combining the iconic NNUVA hexagon/star
+      tier glyphs with the standardized NQI label (Sub-..Bloat) or semantic
+      error/N/A badge.
+
+    Output:
+      - Return (str): ANSI-styled NQI badge string.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      "\x1b[38;5;117m✪✪⬡ Optimal+\x1b[0m"
+    """
+    if str(nqi_val) == 'ERR':
+        return f'{RED}■ ERR{RESET}'
+    if not str(nqi_val).isdigit():
+        return f'{GRAY}○ N/A{RESET}'
+    idx = max(0, min(6, int(nqi_val)))
+    col = nqi_color(idx)
+    glyph = NQI_INDICATORS[idx]
+    lbl = NQI_LABELS[idx]
+    if short:
+        return f'{col}{glyph}{RESET}'
+    return f'{col}{glyph} {lbl}{RESET}'
+
+
+def res_badge(res_str: str) -> str:
+    """
+    Input:
+      - Parameters:
+          * res_str (str): Normalized resolution string ('4K', '1080p',
+            '720p', '480p', or empty).
+      - External Sources:
+          * Module theme globals CYAN, GREEN, YELLOW, GRAY, BOLD, RESET.
+
+    Objective:
+      Apply semantic dark/light-safe color styling to a video resolution tier.
+
+    Output:
+      - Return (str): ANSI-styled resolution string.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      "\x1b[38;5;117m\x1b[1m4K\x1b[0m"
+    """
+    if res_str == '4K':
+        return f'{CYAN}{BOLD}4K{RESET}'
+    if res_str == '1080p':
+        return f'{GREEN}1080p{RESET}'
+    if res_str == '720p':
+        return f'{YELLOW}720p{RESET}'
+    return f'{GRAY}{res_str or "-"}{RESET}'
+
+
+def hdr_short(hdr_str: str) -> str:
+    """
+    Input:
+      - Parameters:
+          * hdr_str (str): Normalized HDR/SDR descriptor from
+            parse_ffprobe_data() (e.g., 'DV P8 (HDR10)', 'HDR10+', 'SDR').
+      - External Sources:
+          * Module theme globals GRAY, MAGENTA, YELLOW, CYAN, RESET.
+
+    Objective:
+      Condense dynamic-range labels to fit cleanly in the fixed-width HDR
+      table column while highlighting Dolby Vision and HDR10/HDR10+ streams.
+
+    Output:
+      - Return (str): Compact ANSI-styled HDR/SDR badge string.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      "\x1b[38;5;183mDV P8\x1b[0m"
+    """
+    if not hdr_str or hdr_str == 'SDR':
+        return f'{GRAY}SDR{RESET}'
+    if 'DV' in hdr_str:
+        parts = hdr_str.split(' ')
+        dv_tag = f'{parts[0]} {parts[1]}' if len(parts) > 1 else parts[0]
+        return f'{MAGENTA}{dv_tag}{RESET}'
+    if 'HDR10+' in hdr_str:
+        return f'{YELLOW}HDR10+{RESET}'
+    if 'HDR10' in hdr_str:
+        return f'{YELLOW}HDR10{RESET}'
+    return f'{CYAN}{hdr_str}{RESET}'
+
+
+def fmt_runtime_hm(total_sec: float) -> str:
+    """
+    Input:
+      - Parameters:
+          * total_sec (float): Aggregate runtime in seconds.
+      - External Sources: None.
+
+    Objective:
+      Format cumulative library or folder runtime compactly as 'Xh YYm' or
+      'Ym' for banners and folder summary rows.
+
+    Output:
+      - Return (str): Compact hour/minute string.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      "137h 09m"
+    """
+    h = int(total_sec // 3600)
+    m = int((total_sec % 3600) // 60)
+    return f'{h}h {m:02d}m' if h else f'{m}m'
+
+
+def _relative_group(filepath: Path, root_base: Path) -> tuple:
+    """
+    Input:
+      - Parameters:
+          * filepath (Path): Resolved absolute path to a discovered video file.
+          * root_base (Path): Anchor directory used to group top-level folders.
+      - External Sources: None (pure Path arithmetic).
+
+    Objective:
+      Compute the (top_folder_name, sub_relative_path) grouping tuple for
+      filepath relative to root_base, returning ('(root)', '') for files
+      sitting directly inside root_base.
+
+    Output:
+      - Return (tuple[str, str]): (group_folder, sub_path).
+      - Side Effects: None (pure function).
+
+    Example Output:
+      ("Planet.Earth", "Season 01")
+    """
+    try:
+        rel = filepath.parent.relative_to(root_base)
+        parts = rel.parts
+    except ValueError:
+        parts = filepath.parent.parts[-2:] if len(filepath.parent.parts) >= 2 else filepath.parent.parts
+    if not parts:
+        return ('(root)', '')
+    return (parts[0], '/'.join(parts[1:]))
+
+
+def discover_media_files(paths: list, find_query: Optional[str] = None) -> tuple:
+    """
+    Input:
+      - Parameters:
+          * paths (list[str]): Target files, directories, or glob patterns
+            (defaults to non-hidden entries in current directory when empty).
+          * find_query (str | None): Optional case-insensitive substring/fuzzy
+            path filter.
+      - External Sources:
+          * Local filesystem via Path.iterdir(), Path.glob(), and os.walk().
+
+    Objective:
+      Discover all unique supported video files under paths (skipping sample
+      directories/clips) and apply optional exact + Levenshtein fuzzy --find
+      filtering.
+
+    Output:
+      - Return (tuple[list[Path], Path, str, bool]):
+          * unique_files: Sorted list of resolved matching video Path objects.
+          * root_base: Anchor directory for folder grouping.
+          * root_label: Human-readable root label for card banners.
+          * fuzzy_used: True if fuzzy fallback was used for find_query.
+      - Side Effects: Read-only filesystem traversal.
+
+    Example Output:
+      ([PosixPath('/mnt/media/Movie.mkv')], PosixPath('/mnt/media'), '/mnt/media', False)
+    """
+    # Step 1: Resolve target path list and grouping anchor directory
+    if not paths:
+        try:
+            eff_paths = [f.name for f in Path('.').iterdir() if not f.name.startswith('.')]
+        except Exception:
+            # Fail-open on unreadable current directory: return empty discovery cleanly.
+            eff_paths = []
+        root_base = Path.cwd().resolve()
+        root_label = str(root_base)
+    else:
+        eff_paths = list(paths)
+        first_p = Path(eff_paths[0])
+        root_base = first_p.resolve() if (len(eff_paths) == 1 and first_p.is_dir()) else Path.cwd().resolve()
+        root_label = str(first_p.resolve()) if len(eff_paths) == 1 else f'{len(eff_paths)} paths'
+
+    # Step 2: Walk directories and expand globs while filtering sample clips
+    files = []
+    for p_str in eff_paths:
+        p = Path(p_str)
+        if '*' in p_str or '?' in p_str or not p.exists():
+            for f in Path('.').glob(p_str):
+                if is_valid_media(f):
+                    files.append(f.resolve())
+                elif f.is_dir() and is_valid_dir(f):
+                    for sub in f.iterdir():
+                        if is_valid_media(sub):
+                            files.append(sub.resolve())
+            continue
+        if p.is_file() and is_valid_media(p):
+            files.append(p.resolve())
+        elif p.is_dir() and is_valid_dir(p):
+            for root, dirs, files_in_root in os.walk(p):
+                dirs[:] = sorted(d for d in dirs if is_valid_dir(Path(root) / d))
+                files.extend((Path(root) / fname).resolve() for fname in files_in_root if is_valid_media(Path(root) / fname))
+
+    unique_files = sorted(set(files), key=lambda x: str(x).lower())
+
+    # Step 3: Apply optional --find exact filter with Levenshtein fuzzy fallback
+    fuzzy_used = False
+    if find_query and unique_files:
+        tokens = find_query.lower().split()
+        exact = [f for f in unique_files if all(t in str(f).lower() for t in tokens)]
+        if exact:
+            unique_files = exact
+        else:
+            fuzzy = []
+            for f in unique_files:
+                pl = str(f).lower()
+                words = [w for w in re.split(r'[\s/_.\-\[\]\(\)]+', pl) if w]
+                if all(t in pl or _fuzzy_token_match(t, words) for t in tokens):
+                    fuzzy.append(f)
+            unique_files = fuzzy
+            fuzzy_used = bool(fuzzy)
+
+    return unique_files, root_base, root_label, fuzzy_used
+
+
+def collect_media_telemetry(
+    paths: list,
+    nqi_audio: bool = False,
+    find_query: Optional[str] = None,
+    on_progress=None,
+) -> dict:
+    """
+    Input:
+      - Parameters:
+          * paths (list[str]): Target paths or globs to scan.
+          * nqi_audio (bool): Forwarded to analyze_file() to toggle lossless
+            audio bonus in NQI scoring.
+          * find_query (str | None): Optional --find filter query.
+          * on_progress (callable | None): Optional ncrush spinner callback
+            accepting (pct=..., detail=...).
+      - External Sources:
+          * Filesystem discovery via discover_media_files().
+          * Concurrent ffprobe/cache probing via ThreadPoolExecutor(analyze_file).
+          * Wall-clock timestamp via datetime.datetime.now().
+
+    Objective:
+      Run the complete media discovery and concurrent ffprobe telemetry scan,
+      emitting live percentage and active-folder progress updates for
+      run_with_spinner() and normalizing each file record with abs_path,
+      group, sub_path, and numeric nqi_num fields.
+
+    Output:
+      - Return (dict): Telemetry bundle with keys 'root_label', 'root_base',
+        'files', 'find_query', 'fuzzy_used', and 'scanned_at'.
+      - Side Effects: Spawns up to MAX_THREADS worker threads executing
+        analyze_file() (cache lookups and read-only ffprobe subprocesses).
+
+    Example Output:
+      {
+          'root_label': '/mnt/shin6/video/documentaries',
+          'root_base': '/mnt/shin6/video/documentaries',
+          'files': [{'file': 'Ep01.mkv', 'group': 'Planet.Earth', 'nqi_num': 5, ...}],
+          'find_query': None,
+          'fuzzy_used': False,
+          'scanned_at': '22:15:00',
+      }
+    """
+    # Step 1: Discover and filter target video files
+    if on_progress:
+        on_progress(pct=2, detail='Discovering video files...')
+
+    unique_files, root_base, root_label, fuzzy_used = discover_media_files(paths, find_query)
+    total = len(unique_files)
+    if on_progress:
+        on_progress(pct=8, detail=f'Found {total} video files · probing...')
+
+    # Step 2: Probe all discovered files concurrently and attach grouping metadata
+    results = []
+    if total > 0:
+        done = 0
+        with ThreadPoolExecutor(max_workers=MAX_THREADS) as ex:
+            fut_map = {ex.submit(analyze_file, fp, nqi_audio): fp for fp in unique_files}
+            for fut in as_completed(fut_map):
+                fp = fut_map[fut]
+                done += 1
+                res = fut.result()
+                if not res.get('skip'):
+                    grp, sub = _relative_group(fp, root_base)
+                    res['abs_path'] = str(fp)
+                    res['group'] = grp
+                    res['top_dir'] = grp
+                    res['sub_path'] = sub
+                    res['nqi_num'] = int(res['NQI']) if str(res.get('NQI', '')).isdigit() else -1
+                    results.append(res)
+                if on_progress and (done == total or done % max(1, total // 40) == 0):
+                    pct = 10 + int((done / total) * 88)
+                    on_progress(pct=pct, detail=f'{done}/{total} · {fp.parent.name}')
+
+    results.sort(key=lambda r: (r['group'].lower(), r['sub_path'].lower(), r['file'].lower()))
+    if on_progress:
+        on_progress(pct=100, detail=f'{len(results)} files analyzed')
+
+    return {
+        'root_label': root_label,
+        'root_base': str(root_base),
+        'files': results,
+        'find_query': find_query,
+        'fuzzy_used': fuzzy_used,
+        'scanned_at': datetime.datetime.now().strftime('%H:%M:%S'),
+    }
+
+
+def compute_stats(files: list) -> dict:
+    """
+    Input:
+      - Parameters:
+          * files (list[dict]): Parsed media telemetry dicts from
+            collect_media_telemetry().
+      - External Sources: None.
+
+    Objective:
+      Aggregate file counts, byte size, cumulative duration, NQI 0-6 bucket
+      counts, quality tier rollups (optimal/acceptable/sub/bloat/errors), and
+      resolution/codec/HDR frequency tables for banners and summary views.
+
+    Output:
+      - Return (dict): Aggregate statistics dictionary containing 'count',
+        'total_bytes', 'total_dur', 'nqi_counts', 'res_counts',
+        'codec_counts', 'hdr_counts', 'optimal', 'acceptable', 'sub',
+        'bloat', and 'errors'.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      {'count': 163, 'total_bytes': 1185000000000, 'optimal': 40, 'sub': 106, 'bloat': 0, ...}
+    """
+    valid = [r for r in files if not r.get('error')]
+    total_bytes = sum(r['size_bytes'] for r in files)
+    total_dur = sum(r.get('duration_sec', 0) or 0 for r in valid)
+    nqi_counts = defaultdict(int)
+    res_counts = defaultdict(int)
+    codec_counts = defaultdict(int)
+    hdr_counts = defaultdict(int)
+    for r in valid:
+        if r.get('nqi_num', -1) >= 0:
+            nqi_counts[r['nqi_num']] += 1
+        if r.get('RES'):
+            res_counts[r['RES']] += 1
+        if r.get('VIDEO'):
+            codec_counts[r['VIDEO']] += 1
+        if r.get('HDR'):
+            hdr_counts[r['HDR']] += 1
+    return {
+        'count': len(files),
+        'total_bytes': total_bytes,
+        'total_dur': total_dur,
+        'nqi_counts': dict(nqi_counts),
+        'res_counts': dict(res_counts),
+        'codec_counts': dict(codec_counts),
+        'hdr_counts': dict(hdr_counts),
+        'optimal': nqi_counts[4] + nqi_counts[5],
+        'acceptable': nqi_counts[3],
+        'sub': nqi_counts[0] + nqi_counts[1] + nqi_counts[2],
+        'bloat': nqi_counts[6],
+        'errors': sum(1 for r in files if r.get('error')),
+    }
+
+
+def build_folder_agg(group_name: str, items: list) -> dict:
+    """
+    Input:
+      - Parameters:
+          * group_name (str): Top-level folder name.
+          * items (list[dict]): Parsed media records belonging to group_name.
+      - External Sources: None.
+
+    Objective:
+      Summarize a multi-file media folder into a single collapsible folder
+      record with cumulative size, cumulative runtime, rounded mean NQI, and
+      dominant resolution/codec/HDR metadata.
+
+    Output:
+      - Return (dict): Folder aggregate dict with keys 'name', 'files',
+        'count', 'total_bytes', 'total_dur', 'avg_nqi', 'top_res', 'top_vid',
+        and 'top_hdr'.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      {'name': 'Planet.Earth', 'count': 25, 'total_bytes': 320000000000, 'avg_nqi': 3, ...}
+    """
+    total_bytes = sum(r['size_bytes'] for r in items)
+    total_dur = sum(r.get('duration_sec', 0) or 0 for r in items if not r.get('error'))
+    valid_nqis = [r['nqi_num'] for r in items if r.get('nqi_num', -1) >= 0]
+    avg_nqi = int(round(sum(valid_nqis) / len(valid_nqis))) if valid_nqis else -1
+    res_c, vid_c, hdr_c = defaultdict(int), defaultdict(int), defaultdict(int)
+    for r in items:
+        if r.get('RES'): res_c[r['RES']] += 1
+        if r.get('VIDEO'): vid_c[r['VIDEO']] += 1
+        if r.get('HDR'): hdr_c[r['HDR']] += 1
+    return {
+        'name': group_name,
+        'files': items,
+        'count': len(items),
+        'total_bytes': total_bytes,
+        'total_dur': total_dur,
+        'avg_nqi': avg_nqi,
+        'top_res': max(res_c.items(), key=lambda x: x[1])[0] if res_c else '-',
+        'top_vid': max(vid_c.items(), key=lambda x: x[1])[0] if vid_c else '-',
+        'top_hdr': max(hdr_c.items(), key=lambda x: x[1])[0] if hdr_c else 'SDR',
+    }
+
+
+def apply_filter_and_sort(
+    files: list,
+    filter_query: str = '',
+    quick_filter: Optional[str] = None,
+    sort_key: str = 'name',
+) -> list:
+    """
+    Input:
+      - Parameters:
+          * files (list[dict]): Full media file list from telemetry.
+          * filter_query (str): Live '/' substring filter matched against
+            filename, folder, codec, resolution, and HDR string.
+          * quick_filter (str | None): Optional quick-filter slug ('sub',
+            'opt', 'bloat', '4k', or None).
+          * sort_key (str): Sort mode ('name', 'size', 'nqi_asc', 'nqi_desc').
+      - External Sources: None.
+
+    Objective:
+      Filter and order media file records according to active interactive
+      filters and sort mode without mutating the source list.
+
+    Output:
+      - Return (list[dict]): New filtered and sorted list of media records.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      [{'file': 'Movie.2160p.mkv', 'size_bytes': 24500000000, 'nqi_num': 5, ...}]
+    """
+    out = files
+    if quick_filter == 'sub':
+        out = [r for r in out if 0 <= r.get('nqi_num', -1) <= 2]
+    elif quick_filter == 'opt':
+        out = [r for r in out if r.get('nqi_num', -1) in (4, 5)]
+    elif quick_filter == 'bloat':
+        out = [r for r in out if r.get('nqi_num', -1) == 6]
+    elif quick_filter == '4k':
+        out = [r for r in out if r.get('RES') == '4K']
+
+    if filter_query:
+        q = filter_query.lower().strip()
+        out = [
+            r for r in out
+            if q in r['file'].lower()
+            or q in r.get('group', '').lower()
+            or q in r.get('VIDEO', '').lower()
+            or q in r.get('RES', '').lower()
+            or q in r.get('HDR', '').lower()
+        ]
+
+    if sort_key == 'size':
+        return sorted(out, key=lambda r: -r['size_bytes'])
+    if sort_key == 'nqi_asc':
+        return sorted(out, key=lambda r: (99 if r.get('nqi_num', -1) < 0 else r['nqi_num'], -r['size_bytes']))
+    if sort_key == 'nqi_desc':
+        return sorted(out, key=lambda r: (-r.get('nqi_num', -1), -r['size_bytes']))
+    return sorted(out, key=lambda r: (r.get('group', '').lower(), r.get('sub_path', '').lower(), r['file'].lower()))
+
+
+def build_overview_entries(
+    files: list,
+    collapsed_folders: set,
+    interactive: bool = True,
+    sort_key: str = 'name',
+) -> list:
+    """
+    Input:
+      - Parameters:
+          * files (list[dict]): Filtered and sorted media file records.
+          * collapsed_folders (set[str]): Folder names currently folded.
+          * interactive (bool): Append anchored [a] Summary and [c] Cache
+            action bars when True.
+          * sort_key (str): Active sort order applied to folder aggregates.
+      - External Sources: None.
+
+    Objective:
+      Build the flat navigable L0 Overview row list pairing collapsible group
+      folders (▸/▾) with their visible tree children (├─/└─), followed by
+      anchored bottom action bars in interactive mode.
+
+    Output:
+      - Return (list[tuple[str, Any, dict]]): Ordered (entry_type, payload,
+        meta) tuples where entry_type is 'folder', 'file', 'summary_bar', or
+        'cache_bar'.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      [('folder', {'name': 'Planet.Earth', ...}, {'collapsed': True}), ('summary_bar', None, {})]
+    """
+    grouped = defaultdict(list)
+    for r in files:
+        grouped[r.get('group', '(root)')].append(r)
+
+    aggs = [build_folder_agg(g, items) for g, items in grouped.items()]
+    if sort_key == 'size':
+        aggs.sort(key=lambda a: -a['total_bytes'])
+    elif sort_key == 'nqi_asc':
+        aggs.sort(key=lambda a: (99 if a['avg_nqi'] < 0 else a['avg_nqi'], -a['total_bytes']))
+    elif sort_key == 'nqi_desc':
+        aggs.sort(key=lambda a: (-a['avg_nqi'], -a['total_bytes']))
+    else:
+        aggs.sort(key=lambda a: (0 if a['name'] == '(root)' else 1, a['name'].lower()))
+
+    entries = []
+    for agg in aggs:
+        if agg['name'] == '(root)' or (agg['count'] == 1 and not agg['files'][0].get('sub_path')):
+            for r in agg['files']:
+                entries.append(('file', r, {'tree': None}))
+        else:
+            is_col = agg['name'] in collapsed_folders
+            entries.append(('folder', agg, {'collapsed': is_col}))
+            if not is_col:
+                f_list = agg['files']
+                for i, r in enumerate(f_list):
+                    tree_pos = 'last' if i == len(f_list) - 1 else 'mid'
+                    entries.append(('file', r, {'tree': tree_pos}))
+
+    if interactive:
+        entries.append(('summary_bar', None, {}))
+        entries.append(('cache_bar', None, {}))
+    return entries
+
+
+def render_checkpoint_block(
+    meta: dict,
+    inner_w: int,
+    checkpoint_btn: int,
+    show_action_info: bool,
+    indent: str = '  ',
+) -> tuple:
+    """
+    Input:
+      - Parameters:
+          * meta (dict): Checkpoint descriptor with keys 'title', 'risk',
+            'cmd_str', 'info', and 'impact'.
+          * inner_w (int): Exact inner box width.
+          * checkpoint_btn (int): Focused horizontal button index (0=Yes,
+            1=No, 2=Info).
+          * show_action_info (bool): Toggle verbose scope/impact details.
+          * indent (str): Leading margin spaces (default '  ').
+      - External Sources:
+          * Module theme globals DARK_GRAY, YELLOW, GRAY, WHITE, CYAN, GREEN,
+            RED, BG_SEL, BOLD, RESET.
+
+    Objective:
+      Render the canonical dockver/mdamn Level 2 Safe Action Checkpoint card
+      showing action title, risk badge, wrapped command/action preview,
+      toggleable impact details, horizontal [Yes] / [No] / [Info] buttons,
+      and closing border with animated ⬡/⬢ signature.
+
+    Output:
+      - Return (tuple[list[str], int]): (boxed_lines, button_row_offset).
+      - Side Effects: None (pure rendering function).
+
+    Example Output:
+      (['  ├──...──┤', '  │ Action Checkpoint: ... │', ..., '  ╰──...⬡─╯'], 9)
+    """
+    lines = []
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(f'{BOLD}{YELLOW}Action Checkpoint: {meta["title"]}{RESET}', inner_w, DARK_GRAY, indent))
+    lines.append(render_full_span_row(f'  {meta["risk"]}', inner_w, DARK_GRAY, indent))
+    for ci, cln in enumerate(textwrap.wrap(meta['cmd_str'], width=max(40, inner_w - 16))):
+        prefix = f'  {GRAY}Action:{RESET}  ' if ci == 0 else '           '
+        lines.append(render_full_span_row(f'{prefix}{WHITE}{cln}{RESET}', inner_w, DARK_GRAY, indent))
+
+    if show_action_info:
+        lines.append(render_full_span_row('', inner_w, DARK_GRAY, indent))
+        for wln in textwrap.wrap(meta['info'], width=max(40, inner_w - 10)):
+            lines.append(render_full_span_row(f'  {GRAY}{wln}{RESET}', inner_w, DARK_GRAY, indent))
+        lines.append(render_full_span_row(f'  {CYAN}Impact:{RESET}  {WHITE}{meta["impact"]}{RESET}', inner_w, DARK_GRAY, indent))
+
+    lines.append(render_full_span_row('', inner_w, DARK_GRAY, indent))
+    btns = [
+        (' Yes, Execute (y) ', GREEN),
+        (' No, Cancel (n) ',   RED),
+        (' Toggle Info (i) ',  CYAN),
+    ]
+    btn_parts = []
+    for b_i, (b_lbl, b_col) in enumerate(btns):
+        if b_i == checkpoint_btn:
+            btn_parts.append(f'{BG_SEL}{BOLD}{b_col}[{b_lbl}]{RESET}')
+        else:
+            btn_parts.append(f'{DARK_GRAY}[{RESET}{GRAY}{b_lbl}{DARK_GRAY}]{RESET}')
+    sel_offset = len(lines)
+    lines.append(render_full_span_row('  ' + '   '.join(btn_parts), inner_w, DARK_GRAY, indent))
+    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
+    return lines, sel_offset
+
+
+def render_overview_card(
+    telemetry: dict,
+    filtered_files: list,
+    layout: dict,
+    collapsed_folders: set,
+    cursor_idx: int = 0,
+    interactive: bool = False,
+    filter_query: str = '',
+    quick_filter: Optional[str] = None,
+    sort_key: str = 'name',
+    indent: str = '  ',
+) -> tuple:
+    """
+    Input:
+      - Parameters:
+          * telemetry (dict): Full media scan telemetry from
+            collect_media_telemetry().
+          * filtered_files (list[dict]): Active filtered/sorted media rows.
+          * layout (dict): Table geometry from compute_nnuva_layout().
+          * collapsed_folders (set[str]): Folded folder names.
+          * cursor_idx (int): Highlighted entry index in interactive mode.
+          * interactive (bool): True for TUI mode (selection cursor, anchored
+            [a]/[c] bars, 2-row hover preview, animated marker); False for
+            -l/--list static mode (compact breakdown + cache footers + static
+            ⬡ marker).
+          * filter_query (str): Active '/' filter string.
+          * quick_filter (str | None): Active quick-filter tag.
+          * sort_key (str): Active sort mode key.
+          * indent (str): Leading margin spaces (default '  ').
+      - External Sources:
+          * Module global_cache metadata (filepath, data count, enabled) and
+            theme globals.
+
+    Objective:
+      Render the Level 0 Library Overview rounded-box card with exact outer
+      alignment across banner, adaptive column headers, collapsible folders,
+      tree children, and either interactive action bars + 2-row preview strip
+      or static -l/--list footers.
+
+    Output:
+      - Return (tuple[list[str], int, list[tuple]]): (lines, sel_line_idx,
+        entries).
+      - Side Effects: Read-only stat() on ~/.nnuva/ffprobe_cache.json if
+        present.
+
+    Example Output:
+      (['  ╭──────...──────╮', '  │ NNUVA — ... │', ..., '  ╰──...⬡─╯'], 5, [...])
+    """
+    # Step 1: Build top banner and adaptive grid header
+    widths = layout['widths']
+    aligns = layout['aligns']
+    inner_w = layout['inner_w']
+    extended = (len(widths) == 9)
+    stats = compute_stats(filtered_files)
+    entries = build_overview_entries(filtered_files, collapsed_folders, interactive=interactive, sort_key=sort_key)
+
+    lines = []
+    sel_line_idx = 0
+    selected_entry = None
+
+    parts = [
+        f'{WHITE}{stats["count"]} files{RESET}',
+        f'{WHITE}{format_size(stats["total_bytes"])}{RESET}',
+        f'{GRAY}~{fmt_runtime_hm(stats["total_dur"])}{RESET}',
+        f'{GREEN}{stats["optimal"]} optimal{RESET}',
+    ]
+    if stats['acceptable']:
+        parts.append(f'{YELLOW}{stats["acceptable"]} ok{RESET}')
+    if stats['sub']:
+        parts.append(f'{ORANGE}{stats["sub"]} sub{RESET}')
+    if stats['bloat']:
+        parts.append(f'{WHITE}{BOLD}{stats["bloat"]} bloat{RESET}')
+    if stats['errors']:
+        parts.append(f'{RED}{stats["errors"]} err{RESET}')
+
+    tags = []
+    if quick_filter:
+        tags.append(f'{YELLOW}[FILTER: {quick_filter.upper()}]{RESET}')
+    if filter_query:
+        tags.append(f'{CYAN}[/{filter_query}]{RESET}')
+    if sort_key != 'name':
+        tags.append(f'{BLUE}[SORT: {dict(SORT_MODES).get(sort_key, sort_key)}]{RESET}')
+    tag_str = ('  ' + ' '.join(tags)) if tags else ''
+
+    banner = (
+        f'{BOLD}{WHITE}NNUVA{RESET} {GRAY}— {telemetry["root_label"]} · '
+        + f' {DARK_GRAY}·{RESET} '.join(parts) + tag_str
+    )
+
+    lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(banner, inner_w, DARK_GRAY, indent))
+    lines.append(render_junction_line([inner_w - 2], widths, '├', '┤', '─', DARK_GRAY, indent))
+    lines.append(render_grid_row([f'{BOLD}{WHITE}{h}{RESET}' for h in layout['headers']], widths, aligns, DARK_GRAY, indent))
+    lines.append(render_junction_line(widths, widths, '├', '┤', '─', DARK_GRAY, indent))
+
+    # Step 2: Render collapsible folders and file tree rows
+    grid_entries = [e for e in entries if e[0] not in ('summary_bar', 'cache_bar')]
+    if not grid_entries:
+        lines.append(render_full_span_row(f'{YELLOW}■ No video files match the current filter.{RESET}', inner_w, DARK_GRAY, indent))
+    else:
+        for e_idx, (etype, eobj, emeta) in enumerate(grid_entries):
+            is_sel = (interactive and e_idx == cursor_idx)
+            if is_sel:
+                sel_line_idx = len(lines)
+                selected_entry = (etype, eobj, emeta)
+            ptr = row_prefix(is_sel, interactive)
+
+            if etype == 'folder':
+                agg = eobj
+                arrow = '▸' if emeta['collapsed'] else '▾'
+                name_cell = f'{ptr}{CYAN}{BOLD}{arrow} {agg["name"]}/{RESET} {GRAY}({agg["count"]}){RESET}'
+                if extended:
+                    row_cells = [
+                        name_cell,
+                        f'{WHITE}{format_size(agg["total_bytes"])}{RESET}',
+                        f'{GRAY}{fmt_runtime_hm(agg["total_dur"])}{RESET}',
+                        res_badge(agg['top_res']),
+                        f'{GRAY}{agg["top_vid"]}{RESET}',
+                        f'{GRAY}-{RESET}',
+                        f'{GRAY}-{RESET}',
+                        hdr_short(agg['top_hdr']),
+                        nqi_badge(agg['avg_nqi']),
+                    ]
+                else:
+                    row_cells = [
+                        name_cell,
+                        f'{WHITE}{format_size(agg["total_bytes"])}{RESET}',
+                        f'{GRAY}{fmt_runtime_hm(agg["total_dur"])}{RESET}',
+                        res_badge(agg['top_res']),
+                        f'{GRAY}{agg["top_vid"]}{RESET}',
+                        hdr_short(agg['top_hdr']),
+                        nqi_badge(agg['avg_nqi']),
+                    ]
+                lines.append(render_grid_row(row_cells, widths, aligns, DARK_GRAY, indent, selected=is_sel))
+            else:
+                r = eobj
+                tree = emeta.get('tree')
+                disp_name = f'{r["sub_path"]}/{r["file"]}' if (tree and r.get('sub_path')) else r['file']
+                if tree == 'mid':
+                    lbl = f'{DARK_GRAY}├─{RESET} {WHITE}{BOLD if is_sel else ""}{disp_name}{RESET}'
+                elif tree == 'last':
+                    lbl = f'{DARK_GRAY}└─{RESET} {WHITE}{BOLD if is_sel else ""}{disp_name}{RESET}'
+                else:
+                    lbl = f'{WHITE}{BOLD if is_sel else ""}{disp_name}{RESET}'
+                if extended:
+                    row_cells = [
+                        f'{ptr}{lbl}',
+                        f'{WHITE}{r["SIZE"]}{RESET}',
+                        f'{GRAY}{r.get("DUR", "-")}{RESET}',
+                        res_badge(r.get('RES', '')),
+                        f'{WHITE}{r.get("VIDEO", "-")}{RESET}',
+                        f'{GRAY}{r.get("BITRATE", "-")}{RESET}',
+                        f'{GRAY}{r.get("AUDIO", "-")}{RESET}',
+                        hdr_short(r.get('HDR', 'SDR')),
+                        nqi_badge(r.get('NQI', '')),
+                    ]
+                else:
+                    row_cells = [
+                        f'{ptr}{lbl}',
+                        f'{WHITE}{r["SIZE"]}{RESET}',
+                        f'{GRAY}{r.get("DUR", "-")}{RESET}',
+                        res_badge(r.get('RES', '')),
+                        f'{WHITE}{r.get("VIDEO", "-")}{RESET}',
+                        hdr_short(r.get('HDR', 'SDR')),
+                        nqi_badge(r.get('NQI', '')),
+                    ]
+                lines.append(render_grid_row(row_cells, widths, aligns, DARK_GRAY, indent, selected=is_sel))
+
+    # Step 3: Render interactive anchored bars + 2-row hover preview OR static -l footers
+    c_path = global_cache.filepath
+    c_sz = format_size(c_path.stat().st_size) if c_path.exists() else '0B'
+    c_cnt = len(global_cache.data)
+
+    if interactive:
+        lines.append(render_junction_line(widths if grid_entries else [inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+
+        sum_idx = len(grid_entries)
+        is_sum_sel = (cursor_idx == sum_idx)
+        if is_sum_sel:
+            sel_line_idx = len(lines)
+            selected_entry = ('summary_bar', stats, {})
+        sum_ptr = row_prefix(is_sum_sel, True)
+        sum_hint = f'  {CYAN}[Enter: Open Breakdown & Quick-Filters]{RESET}' if is_sum_sel else ''
+        top_res_s = ' · '.join(f'{k}={v}' for k, v in sorted(stats['res_counts'].items(), key=lambda x: -x[1])[:3])
+        sum_line = (
+            f'{sum_ptr}{YELLOW}{BOLD}[a] Quality Summary & NQI Breakdown{RESET}  '
+            f'{GRAY}{top_res_s} · {stats["optimal"]} optimal · {stats["sub"]} sub{RESET}{sum_hint}'
+        )
+        lines.append(render_full_span_row(sum_line, inner_w, DARK_GRAY, indent, bg=(BG_SEL if is_sum_sel else '')))
+
+        cache_idx = len(grid_entries) + 1
+        is_c_sel = (cursor_idx == cache_idx)
+        if is_c_sel:
+            sel_line_idx = len(lines)
+            selected_entry = ('cache_bar', None, {})
+        c_ptr = row_prefix(is_c_sel, True)
+        c_hint = f'  {CYAN}[Enter: Inspect & Prune]{RESET}' if is_c_sel else ''
+        c_mode = 'persistent' if global_cache.enabled else 'in-memory'
+        c_line = (
+            f'{c_ptr}{GREEN}{BOLD}[c] Cache & Library Hygiene{RESET}  '
+            f'{GRAY}{c_sz} ffprobe cache · {c_cnt:,} entries · {c_mode}{RESET}{c_hint}'
+        )
+        lines.append(render_full_span_row(c_line, inner_w, DARK_GRAY, indent, bg=(BG_SEL if is_c_sel else '')))
+
+        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        if selected_entry is None:
+            p1 = f'{GRAY}Select a folder or video file to preview full stream telemetry.{RESET}'
+            p2 = f'{DARK_GRAY}Tip: press / to filter, s to sort, Space to fold/expand, e to toggle all folders.{RESET}'
+        elif selected_entry[0] == 'folder':
+            agg = selected_entry[1]
+            st = compute_stats(agg['files'])
+            p1 = (
+                f'{CYAN}{BOLD}{agg["name"]}/{RESET}  {GRAY}({agg["count"]} files · '
+                f'{format_size(agg["total_bytes"])} · ~{fmt_runtime_hm(agg["total_dur"])}){RESET}'
+            )
+            p2 = (
+                f'{GRAY}Quality:{RESET} {GREEN}{st["optimal"]} optimal{RESET} · '
+                f'{YELLOW}{st["acceptable"]} acceptable{RESET} · {ORANGE}{st["sub"]} sub{RESET}  '
+                f'{DARK_GRAY}│{RESET}  {CYAN}[Enter: Focus Folder · Space: Fold/Expand]{RESET}'
+            )
+        elif selected_entry[0] == 'file':
+            r = selected_entry[1]
+            p1 = (
+                f'{WHITE}{BOLD}{r["file"]}{RESET}  {DARK_GRAY}│{RESET}  '
+                f'{GRAY}Bitrate:{RESET} {WHITE}{r.get("BITRATE", "-")}{RESET}  '
+                f'{GRAY}FPS:{RESET} {WHITE}{r.get("FPS", "-")}{RESET}  '
+                f'{GRAY}Depth:{RESET} {WHITE}{r.get("DEPTH", "-")}{RESET}'
+            )
+            p2 = (
+                f'{GRAY}Audio:{RESET} {WHITE}{r.get("AUDIO", "-")}{RESET}  '
+                f'{GRAY}Subs:{RESET} {WHITE}{r.get("SUBS") or "None"}{RESET}  '
+                f'{GRAY}Lang:{RESET} {GRAY}{r.get("LANG") or "-"}{RESET}  '
+                f'{DARK_GRAY}│{RESET}  {CYAN}[Enter: Deep Stream Inspector]{RESET}'
+            )
+        elif selected_entry[0] == 'summary_bar':
+            p1 = f'{YELLOW}{BOLD}Quality Summary & Analytics{RESET}  {GRAY}— NQI 0–6 histogram, Resolution, Codec & HDR distributions{RESET}'
+            p2 = f'{GRAY}Includes 1-key quick-filters to isolate Sub-optimal, Optimal+, Bloat, or 4K files.{RESET}'
+        else:
+            p1 = f'{GREEN}{BOLD}Cache & Library Hygiene{RESET}  {GRAY}— {global_cache.filepath}{RESET}'
+            p2 = f'{GRAY}Inspect instance identity, cache footprint, or safely prune deleted/moved file entries.{RESET}'
+
+        lines.append(render_full_span_row(p1, inner_w, DARK_GRAY, indent))
+        lines.append(render_full_span_row(p2, inner_w, DARK_GRAY, indent))
+        lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
+    else:
+        lines.append(render_junction_line(widths if grid_entries else [inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        res_s = ' · '.join(f'{k}={v}' for k, v in sorted(stats['res_counts'].items(), key=lambda x: -x[1]))
+        cod_s = ' · '.join(f'{k}={v}' for k, v in sorted(stats['codec_counts'].items(), key=lambda x: -x[1]))
+        hdr_s = ' · '.join(f'{k}={v}' for k, v in sorted(stats['hdr_counts'].items(), key=lambda x: -x[1])[:3])
+        lines.append(render_full_span_row(
+            f'{BOLD}{WHITE}Breakdown:{RESET}  {GRAY}Res:{RESET} {WHITE}{res_s or "-"}{RESET}  '
+            f'{DARK_GRAY}│{RESET}  {GRAY}Codec:{RESET} {WHITE}{cod_s or "-"}{RESET}  '
+            f'{DARK_GRAY}│{RESET}  {GRAY}HDR:{RESET} {WHITE}{hdr_s or "-"}{RESET}',
+            inner_w, DARK_GRAY, indent
+        ))
+        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        added = global_cache.additions_this_session
+        add_note = f' (+{added} cached)' if (global_cache.enabled and added > 0) else ('' if global_cache.enabled else ' · in-memory')
+        lines.append(render_full_span_row(
+            f'{GRAY}Cache: {c_sz} ({c_cnt:,} entries{add_note})  │  '
+            f'Run interactively (without -l) for L0→L1→L2 drill-down & stream inspector{RESET}',
+            inner_w, DARK_GRAY, indent
+        ))
+        lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=False))
+
+    return lines, sel_line_idx, entries
+
+
+def render_focused_folder_view(
+    agg: dict,
+    layout: dict,
+    cursor_idx: int = 0,
+    sort_key: str = 'name',
+    indent: str = '  ',
+) -> tuple:
+    """
+    Input:
+      - Parameters:
+          * agg (dict): Folder aggregate dict from build_folder_agg().
+          * layout (dict): Table geometry from compute_nnuva_layout().
+          * cursor_idx (int): Active selection index (0 is always '..').
+          * sort_key (str): Active sort mode applied to child files.
+          * indent (str): Leading margin spaces (default '  ').
+      - External Sources:
+          * Module theme globals.
+
+    Objective:
+      Render the Level 1 Focused Folder card isolating only the selected
+      folder's media files with a mandatory selectable '.. (Back to Overview)'
+      row at index 0 and a 2-row hover preview strip at the bottom.
+
+    Output:
+      - Return (tuple[list[str], int, list[dict]]): (lines, sel_line_idx,
+        sorted_folder_files).
+      - Side Effects: None (pure rendering function).
+
+    Example Output:
+      (['  ╭──────...──────╮', '  │ ▾ Planet.Earth/ ... │', ..., '  ╰──...⬡─╯'], 6, [...])
+    """
+    # Step 1: Build focused folder header and grid header
+    widths = layout['widths']
+    aligns = layout['aligns']
+    inner_w = layout['inner_w']
+    extended = (len(widths) == 9)
+    files = apply_filter_and_sort(agg['files'], sort_key=sort_key)
+    st = compute_stats(files)
+
+    lines = []
+    sel_line_idx = 0
+
+    lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(
+        f'{CYAN}{BOLD}▾ {agg["name"]}/{RESET}  {GRAY}({st["count"]} files · {format_size(st["total_bytes"])} · '
+        f'~{fmt_runtime_hm(st["total_dur"])}){RESET}  {DARK_GRAY}│{RESET}  {nqi_badge(agg["avg_nqi"])}',
+        inner_w, DARK_GRAY, indent
+    ))
+    lines.append(render_junction_line([inner_w - 2], widths, '├', '┤', '─', DARK_GRAY, indent))
+    lines.append(render_grid_row([f'{BOLD}{WHITE}{h}{RESET}' for h in layout['headers']], widths, aligns, DARK_GRAY, indent))
+    lines.append(render_junction_line(widths, widths, '├', '┤', '─', DARK_GRAY, indent))
+
+    # Step 2: Render mandatory '..' back row at index 0 followed by child video rows
+    is_back_sel = (cursor_idx == 0)
+    if is_back_sel:
+        sel_line_idx = len(lines)
+    back_cells = [f'{row_prefix(is_back_sel, True)}{CYAN}{BOLD}..{RESET} {GRAY}(Back to Overview){RESET}'] + [''] * (len(widths) - 1)
+    lines.append(render_grid_row(back_cells, widths, aligns, DARK_GRAY, indent, selected=is_back_sel))
+
+    selected_file = None
+    for idx, r in enumerate(files, start=1):
+        is_sel = (cursor_idx == idx)
+        if is_sel:
+            sel_line_idx = len(lines)
+            selected_file = r
+        disp_name = f'{r["sub_path"]}/{r["file"]}' if r.get('sub_path') else r['file']
+        if extended:
+            row_cells = [
+                f'{row_prefix(is_sel, True)}{WHITE}{BOLD if is_sel else ""}{disp_name}{RESET}',
+                f'{WHITE}{r["SIZE"]}{RESET}',
+                f'{GRAY}{r.get("DUR", "-")}{RESET}',
+                res_badge(r.get('RES', '')),
+                f'{WHITE}{r.get("VIDEO", "-")}{RESET}',
+                f'{GRAY}{r.get("BITRATE", "-")}{RESET}',
+                f'{GRAY}{r.get("AUDIO", "-")}{RESET}',
+                hdr_short(r.get('HDR', 'SDR')),
+                nqi_badge(r.get('NQI', '')),
+            ]
+        else:
+            row_cells = [
+                f'{row_prefix(is_sel, True)}{WHITE}{BOLD if is_sel else ""}{disp_name}{RESET}',
+                f'{WHITE}{r["SIZE"]}{RESET}',
+                f'{GRAY}{r.get("DUR", "-")}{RESET}',
+                res_badge(r.get('RES', '')),
+                f'{WHITE}{r.get("VIDEO", "-")}{RESET}',
+                hdr_short(r.get('HDR', 'SDR')),
+                nqi_badge(r.get('NQI', '')),
+            ]
+        lines.append(render_grid_row(row_cells, widths, aligns, DARK_GRAY, indent, selected=is_sel))
+
+    # Step 3: Render 2-row hover preview strip and signed bottom border
+    lines.append(render_junction_line(widths, [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+    if selected_file:
+        r = selected_file
+        p1 = (
+            f'{GRAY}Bitrate:{RESET} {WHITE}{r.get("BITRATE", "-")}{RESET}  '
+            f'{GRAY}FPS:{RESET} {WHITE}{r.get("FPS", "-")}{RESET}  '
+            f'{GRAY}Depth:{RESET} {WHITE}{r.get("DEPTH", "-")}{RESET}  '
+            f'{GRAY}Audio:{RESET} {WHITE}{r.get("AUDIO", "-")}{RESET}'
+        )
+        p2 = (
+            f'{GRAY}Subs:{RESET} {WHITE}{r.get("SUBS") or "None"}{RESET}  '
+            f'{GRAY}Lang:{RESET} {GRAY}{r.get("LANG") or "-"}{RESET}  '
+            f'{DARK_GRAY}│{RESET}  {CYAN}[Enter: Inspect File · s: Sort · Esc: Back]{RESET}'
+        )
+    else:
+        p1 = f'{CYAN}.. (Back to Overview){RESET}  {GRAY}Press Enter, Esc, b, or ← to return to the Library Overview.{RESET}'
+        p2 = f'{GRAY}Folder NQI:{RESET} {GREEN}{st["optimal"]} optimal{RESET} · {YELLOW}{st["acceptable"]} acceptable{RESET} · {ORANGE}{st["sub"]} sub{RESET}'
+    lines.append(render_full_span_row(p1, inner_w, DARK_GRAY, indent))
+    lines.append(render_full_span_row(p2, inner_w, DARK_GRAY, indent))
+    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
+    return lines, sel_line_idx, files
+
+
+def _load_raw_streams(filepath: str) -> list:
+    """
+    Input:
+      - Parameters:
+          * filepath (str): Absolute path to the video file being inspected.
+      - External Sources:
+          * In-memory global_cache lookup (preferred, zero subprocess cost).
+          * Read-only ffprobe subprocess (10s timeout) on cache miss.
+
+    Objective:
+      Retrieve the raw list of ffprobe stream dictionaries for the inline
+      stream diagnostics view inside the Level 1 File Inspector.
+
+    Output:
+      - Return (list[dict]): List of ffprobe stream dicts, or [] on error.
+      - Side Effects: Read-only stat() and optional ffprobe invocation.
+
+    Example Output:
+      [{'codec_type': 'video', 'codec_name': 'hevc', 'width': 3840, 'height': 2160}]
+    """
+    fp = Path(filepath)
+    try:
+        st = fp.stat()
+        key = f'v{CACHE_VERSION}_{fp.absolute()}_{st.st_size}_{st.st_mtime}'
+        raw = global_cache.get(key)
+    except OSError:
+        raw = None
+    if raw is None:
+        cmd = [
+            'ffprobe', '-v', 'error', '-show_entries',
+            'format=duration,bit_rate:stream=index,codec_type,codec_name,width,height,channels,r_frame_rate,pix_fmt:stream_tags=language,title',
+            '-print_format', 'json', str(fp),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            raw = json.loads(proc.stdout)
+        except Exception:
+            # Fail-open on stream diagnostic probe error: display empty track list without crashing the TUI.
+            return []
+    return raw.get('streams', [])
+
+
+def render_focused_file_view(
+    r: dict,
+    layout: dict,
+    sub_idx: int = 0,
+    show_streams: bool = False,
+    l2_act: Optional[str] = None,
+    checkpoint_btn: int = 1,
+    show_action_info: bool = True,
+    status_msg: Optional[tuple] = None,
+    indent: str = '  ',
+) -> tuple:
+    """
+    Input:
+      - Parameters:
+          * r (dict): Parsed media telemetry dict for the focused video file.
+          * layout (dict): Table geometry from compute_nnuva_layout().
+          * sub_idx (int): Highlighted L1 action index (0..3).
+          * show_streams (bool): Toggle inline raw ffprobe stream listing.
+          * l2_act (str | None): Active L2 checkpoint action key ('reprobe'
+            or None).
+          * checkpoint_btn (int): Active L2 checkpoint button index.
+          * show_action_info (bool): Toggle L2 checkpoint detail paragraph.
+          * status_msg (tuple[bool, str] | None): Optional (ok, msg) banner.
+          * indent (str): Leading margin spaces (default '  ').
+      - External Sources:
+          * Optional raw stream metadata via _load_raw_streams() when
+            show_streams is True.
+
+    Objective:
+      Render the Level 1 Focused Video File Inspector (styled after dockver's
+      service view and mdamn's disk view) displaying full container, video,
+      audio, subtitle, and NQI telemetry plus either the L2 Re-probe
+      Checkpoint or L1 diagnostic actions.
+
+    Output:
+      - Return (tuple[list[str], int]): (boxed_lines, sel_line_idx).
+      - Side Effects: Read-only stream lookup when show_streams is True.
+
+    Example Output:
+      (['  ╭──────...──────╮', '  │ Movie.2160p.mkv │ 4K │ ✪✪⬡ Optimal+ │', ..., '  ╰──...⬡─╯'], 11)
+    """
+    # Step 1: Render file identity header and full technical stream telemetry
+    inner_w = layout['inner_w']
+    lines = []
+    sel_line_idx = 0
+
+    lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(
+        f'{BOLD}{WHITE}{r["file"]}{RESET}  {DARK_GRAY}│{RESET}  {res_badge(r.get("RES", ""))}  '
+        f'{DARK_GRAY}│{RESET}  {nqi_badge(r.get("NQI", ""))}',
+        inner_w, DARK_GRAY, indent
+    ))
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+
+    lines.append(render_full_span_row(f'{GRAY}Path:       {RESET}{WHITE}{r.get("abs_path", r["file"])}{RESET}', inner_w, DARK_GRAY, indent))
+    lines.append(render_full_span_row(
+        f'{GRAY}Container:  {RESET}{WHITE}{r["SIZE"]}{RESET}  {DARK_GRAY}·{RESET}  '
+        f'{GRAY}Runtime:{RESET} {WHITE}{r.get("DUR", "-")}{RESET}  {DARK_GRAY}·{RESET}  '
+        f'{GRAY}Bitrate:{RESET} {WHITE}{r.get("BITRATE", "-")}{RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+
+    lines.append(render_full_span_row(
+        f'{BOLD}{CYAN}VIDEO   {RESET}  {WHITE}{r.get("VIDEO", "-")}{RESET}   '
+        f'{GRAY}Res:{RESET} {res_badge(r.get("RES", ""))}   '
+        f'{GRAY}FPS:{RESET} {WHITE}{r.get("FPS", "-")}{RESET}   '
+        f'{GRAY}Depth:{RESET} {WHITE}{r.get("DEPTH", "-")}{RESET}   '
+        f'{GRAY}Dynamic:{RESET} {hdr_short(r.get("HDR", "SDR"))}',
+        inner_w, DARK_GRAY, indent
+    ))
+    lines.append(render_full_span_row(
+        f'{BOLD}{GREEN}AUDIO   {RESET}  {WHITE}{r.get("AUDIO", "-")}{RESET}   '
+        f'{GRAY}Subtitles:{RESET} {WHITE}{r.get("SUBS") or "None"}{RESET}   '
+        f'{GRAY}Languages:{RESET} {WHITE}{r.get("LANG") or "-"}{RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+    lines.append(render_full_span_row(
+        f'{BOLD}{YELLOW}QUALITY {RESET}  {nqi_badge(r.get("NQI", ""))}   '
+        f'{GRAY}(NQI {r.get("NQI", "-")}/6 — bitrate × codec efficiency × resolution × FPS × bit-depth){RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+
+    # Step 2: Render optional status notice or L2 Re-probe Checkpoint modal
+    if status_msg:
+        ok, msg = status_msg
+        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        lines.append(render_full_span_row(f'{GREEN if ok else RED}{BOLD}■ {msg}{RESET}', inner_w, DARK_GRAY, indent))
+
+    if l2_act == 'reprobe':
+        meta = {
+            'title': 'Fresh ffprobe Re-Scan (Bypass Cache)',
+            'risk': f'{GREEN}● SAFE / READ-ONLY{RESET} — Does not modify or touch the video file on disk.',
+            'cmd_str': f'ffprobe -v error -show_entries format,stream -print_format json "{r["file"]}"',
+            'info': 'Bypasses the cached entry in ~/.nnuva/ffprobe_cache.json and executes a live ffprobe inspection to refresh stream metadata and NQI score.',
+            'impact': 'Takes ~0.2-1.5 seconds (read-only); refreshes cached telemetry when persistent caching is enabled.',
+        }
+        c_lines, c_off = render_checkpoint_block(meta, inner_w, checkpoint_btn, show_action_info, indent)
+        sel_line_idx = len(lines) + c_off
+        lines.extend(c_lines)
+        return lines, sel_line_idx
+
+    # Step 3: Render Level 1 file actions and optional inline ffprobe streams panel
+    actions = [
+        ('back',    '..  (Back)'),
+        ('streams', f'{"Hide" if show_streams else "Inspect"} Raw ffprobe Streams'),
+        ('reprobe', 'Re-probe File with Live ffprobe (L2 Checkpoint)'),
+        ('path',    'Show Shell-Ready Absolute Path'),
+    ]
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(
+        f'{BOLD}{WHITE}File Actions & Diagnostics{RESET} {GRAY}(↑/↓: Select · Enter: Run/Toggle · Esc/←: Back){RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+    for idx, (ak, albl) in enumerate(actions):
+        is_sel = (idx == sub_idx)
+        if is_sel:
+            sel_line_idx = len(lines)
+            hint = f'{CYAN}[Enter: Back]{RESET}' if ak == 'back' else f'{CYAN}[Enter: Select]{RESET}'
+            lines.append(render_full_span_row(f'{CYAN}{BOLD}❯ {albl}{RESET}  {hint}', inner_w, DARK_GRAY, indent, bg=BG_SEL))
+        else:
+            lines.append(render_full_span_row(f'  {WHITE}{albl}{RESET}', inner_w, DARK_GRAY, indent))
+
+    if show_streams:
+        streams = _load_raw_streams(r.get('abs_path', ''))
+        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        lines.append(render_full_span_row(f'{BOLD}{CYAN}Raw ffprobe Streams ({len(streams)} tracks):{RESET}', inner_w, DARK_GRAY, indent))
+        for si, st in enumerate(streams[:14]):
+            st_type = (st.get('codec_type') or '?').upper()[:5]
+            st_cod = (st.get('codec_name') or '?').upper()
+            st_lang = (st.get('tags') or {}).get('language', 'und')
+            extra = ''
+            if st_type == 'VIDEO':
+                extra = f'{st.get("width", "?")}x{st.get("height", "?")} · {st.get("pix_fmt", "")} · {st.get("r_frame_rate", "")}'
+            elif st_type == 'AUDIO':
+                extra = f'{st.get("channels", "?")}ch'
+            lines.append(render_full_span_row(
+                f'  {GRAY}#{si:<2}{RESET} {CYAN}{st_type:<5}{RESET}  {WHITE}{st_cod:<10}{RESET}  {GRAY}lang={st_lang:<4}{RESET}  {GRAY}{extra}{RESET}',
+                inner_w, DARK_GRAY, indent
+            ))
+        if len(streams) > 14:
+            lines.append(render_full_span_row(f'  {GRAY}… +{len(streams) - 14} more streams{RESET}', inner_w, DARK_GRAY, indent))
+
+    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
+    return lines, sel_line_idx
+
+
+def render_summary_view(
+    telemetry: dict,
+    layout: dict,
+    sub_idx: int = 0,
+    interactive: bool = True,
+    indent: str = '  ',
+) -> tuple:
+    """
+    Input:
+      - Parameters:
+          * telemetry (dict): Full media telemetry dict from
+            collect_media_telemetry().
+          * layout (dict): Table geometry from compute_nnuva_layout().
+          * sub_idx (int): Active Quick Filter row index in interactive mode.
+          * interactive (bool): True inside TUI (quick-filter menu + animated
+            signature); False for -s/--summary static output (compact footer
+            + static ⬡ signature).
+          * indent (str): Leading margin spaces (default '  ').
+      - External Sources:
+          * Module global_cache session stats and theme globals.
+
+    Objective:
+      Render the ncrush rounded-box Quality Summary & NQI 0-6 histogram card
+      showing aggregate file count, total size, runtime, NQI distribution bars,
+      Resolution/Codec/HDR breakdowns, and either interactive quick-filters
+      or a clean static -s/--summary footer.
+
+    Output:
+      - Return (tuple[list[str], int, list[tuple]]): (lines, sel_line_idx,
+        quick_filter_actions).
+      - Side Effects: None (pure rendering function).
+
+    Example Output:
+      (['  ╭──────...──────╮', '  │ NNUVA QUALITY SUMMARY ... │', ..., '  ╰──...⬡─╯'], 14, [...])
+    """
+    # Step 1: Compute stats and render header + NQI 0-6 horizontal histogram
+    inner_w = layout['inner_w']
+    files = telemetry['files']
+    st = compute_stats(files)
+    lines = []
+    sel_line_idx = 0
+
+    find_tag = f'  {CYAN}[find: "{telemetry["find_query"]}"]{RESET}' if telemetry.get('find_query') else ''
+    lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(
+        f'{BOLD}{YELLOW}NNUVA QUALITY SUMMARY{RESET}  {GRAY}— {telemetry["root_label"]} · '
+        f'{st["count"]:,} files · {format_size(st["total_bytes"])} · ~{fmt_runtime_hm(st["total_dur"])}{RESET}{find_tag}',
+        inner_w, DARK_GRAY, indent
+    ))
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(f'{BOLD}{WHITE}Quality Distribution (NQI 0–6){RESET}', inner_w, DARK_GRAY, indent))
+
+    max_cnt = max(st['nqi_counts'].values()) if st['nqi_counts'] else 1
+    bar_w = max(16, min(36, inner_w - 42))
+    bf, be = ('#', '-') if WIDE_AMBIGUOUS else ('█', '░')
+    for i in range(7):
+        cnt = st['nqi_counts'].get(i, 0)
+        pct = (cnt / max(1, st['count'])) * 100.0
+        blen = int(round((cnt / max_cnt) * bar_w)) if max_cnt else 0
+        col = nqi_color(i)
+        bar = f'{col}{bf * blen}{DARK_GRAY}{be * (bar_w - blen)}{RESET}'
+        lbl = f'{NQI_LABELS[i]:<11}'
+        lines.append(render_full_span_row(
+            f'  {col}{NQI_INDICATORS[i]}{RESET}  {GRAY}{lbl}{RESET}  {bar}  {WHITE}{cnt:>5}{RESET}  {GRAY}({pct:4.1f}%){RESET}',
+            inner_w, DARK_GRAY, indent
+        ))
+
+    # Step 2: Render Resolution, Codec, and HDR breakdowns
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+    res_s = '   '.join(f'{WHITE}{BOLD}{k}{RESET}={GRAY}{v}{RESET}' for k, v in sorted(st['res_counts'].items(), key=lambda x: -x[1]))
+    cod_s = '   '.join(f'{WHITE}{BOLD}{k}{RESET}={GRAY}{v}{RESET}' for k, v in sorted(st['codec_counts'].items(), key=lambda x: -x[1]))
+    hdr_s = '   '.join(f'{WHITE}{BOLD}{k}{RESET}={GRAY}{v}{RESET}' for k, v in sorted(st['hdr_counts'].items(), key=lambda x: -x[1]))
+    lines.append(render_full_span_row(f'  {GRAY}Resolution:{RESET}  {res_s or "-"}', inner_w, DARK_GRAY, indent))
+    lines.append(render_full_span_row(f'  {GRAY}Codec:     {RESET}  {cod_s or "-"}', inner_w, DARK_GRAY, indent))
+    lines.append(render_full_span_row(f'  {GRAY}HDR Stack: {RESET}  {hdr_s or "-"}', inner_w, DARK_GRAY, indent))
+
+    # Step 3: Render interactive Quick Filters OR static -s/--summary footer
+    actions = [
+        ('back',  '..  (Back to Overview)'),
+        ('sub',   f'Filter Overview → Sub-optimal files (NQI 0–2)  [{st["sub"]} files]'),
+        ('opt',   f'Filter Overview → Optimal / Optimal+ (NQI 4–5)  [{st["optimal"]} files]'),
+        ('bloat', f'Filter Overview → Bloat / Overkill (NQI 6)  [{st["bloat"]} files]'),
+        ('4k',    f'Filter Overview → 4K Resolution Only  [{st["res_counts"].get("4K", 0)} files]'),
+        ('clear', 'Clear All Active Filters'),
+    ]
+    if interactive:
+        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        lines.append(render_full_span_row(f'{BOLD}{WHITE}Quick Filters{RESET} {GRAY}(Enter: Apply & Return to Overview){RESET}', inner_w, DARK_GRAY, indent))
+        for idx, (ak, albl) in enumerate(actions):
+            is_sel = (idx == sub_idx)
+            if is_sel:
+                sel_line_idx = len(lines)
+                lines.append(render_full_span_row(f'{CYAN}{BOLD}❯ {albl}{RESET}', inner_w, DARK_GRAY, indent, bg=BG_SEL))
+            else:
+                lines.append(render_full_span_row(f'  {WHITE}{albl}{RESET}', inner_w, DARK_GRAY, indent))
+        lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
+    else:
+        added = global_cache.additions_this_session
+        cache_note = f'+{added} newly cached' if (global_cache.enabled and added > 0) else ('persistent cache' if global_cache.enabled else 'in-memory mode')
+        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        lines.append(render_full_span_row(
+            f'{GRAY}{cache_note}  │  Run without -s for interactive TUI, or use -l / --list for the rounded table.{RESET}',
+            inner_w, DARK_GRAY, indent
+        ))
+        lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=False))
+    return lines, sel_line_idx, actions
+
+
+def render_cache_view(
+    layout: dict,
+    sub_idx: int = 0,
+    l2_act: Optional[str] = None,
+    checkpoint_btn: int = 1,
+    show_action_info: bool = True,
+    status_msg: Optional[tuple] = None,
+    indent: str = '  ',
+) -> tuple:
+    """
+    Input:
+      - Parameters:
+          * layout (dict): Table geometry from compute_nnuva_layout().
+          * sub_idx (int): Active L1 maintenance action index (0..2).
+          * l2_act (str | None): Active L2 checkpoint key ('prune', 'clear',
+            or None).
+          * checkpoint_btn (int): Focused L2 checkpoint button index.
+          * show_action_info (bool): Toggle L2 detail paragraph.
+          * status_msg (tuple[bool, str] | None): Optional (ok, msg) banner.
+          * indent (str): Leading margin spaces (default '  ').
+      - External Sources:
+          * Module global_cache and global_homebase metadata, plus read-only
+            stat() on ~/.nnuva/ffprobe_cache.json.
+
+    Objective:
+      Render the Level 1 Cache & Library Hygiene card displaying instance
+      identity and cache footprint, with Prune Stale Entries and Clear Cache
+      operations protected by Level 2 Safe Action Checkpoints.
+
+    Output:
+      - Return (tuple[list[str], int]): (boxed_lines, sel_line_idx).
+      - Side Effects: Read-only stat() on ~/.nnuva/ffprobe_cache.json.
+
+    Example Output:
+      (['  ╭──────...──────╮', '  │ CACHE & LIBRARY HYGIENE ... │', ..., '  ╰──...⬡─╯'], 8)
+    """
+    inner_w = layout['inner_w']
+    c_path = global_cache.filepath
+    c_sz = format_size(c_path.stat().st_size) if c_path.exists() else '0B'
+    c_cnt = len(global_cache.data)
+    hb = global_homebase.data
+    lines = []
+    sel_line_idx = 0
+
+    lines.append(render_junction_line([], [inner_w - 2], '╭', '╮', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(
+        f'{BOLD}{GREEN}CACHE & LIBRARY HYGIENE{RESET}  {GRAY}— ~/.nnuva/ffprobe_cache.json{RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(f'  {GRAY}Instance ID:  {RESET}{WHITE}{hb.get("instance_id", "STANDALONE")}{RESET}', inner_w, DARK_GRAY, indent))
+    lines.append(render_full_span_row(f'  {GRAY}Cache File:   {RESET}{WHITE}{c_path}{RESET}', inner_w, DARK_GRAY, indent))
+    lines.append(render_full_span_row(
+        f'  {GRAY}Cache Size:   {RESET}{WHITE}{c_sz}{RESET}   '
+        f'{GRAY}Entries:{RESET} {WHITE}{c_cnt:,}{RESET}   '
+        f'{GRAY}Session Adds:{RESET} {CYAN}{global_cache.additions_this_session}{RESET}',
+        inner_w, DARK_GRAY, indent
+    ))
+
+    if status_msg:
+        ok, msg = status_msg
+        lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+        lines.append(render_full_span_row(f'{GREEN if ok else RED}{BOLD}■ {msg}{RESET}', inner_w, DARK_GRAY, indent))
+
+    if l2_act == 'prune':
+        meta = {
+            'title': 'Prune Stale ffprobe Cache Entries',
+            'risk': f'{YELLOW}■ LOW RISK{RESET} — Removes cache metadata only for deleted/moved video files.',
+            'cmd_str': 'nnuva --prune  (checks os.path.exists() per cached path and compacts ffprobe_cache.json)',
+            'info': 'Scans every entry in ~/.nnuva/ffprobe_cache.json and removes records whose underlying video file no longer exists on disk. Never touches any media file.',
+            'impact': 'Reclaims cache JSON size; active library files remain 100% cached.',
+        }
+        c_lines, c_off = render_checkpoint_block(meta, inner_w, checkpoint_btn, show_action_info, indent)
+        return lines + c_lines, len(lines) + c_off
+
+    if l2_act == 'clear':
+        meta = {
+            'title': 'Clear Entire ffprobe Cache File',
+            'risk': f'{RED}■ CAUTION{RESET} — Deletes ~/.nnuva/ffprobe_cache.json; next full scan will re-probe media.',
+            'cmd_str': f'rm "{c_path}"  (nnuva --clear-cache)',
+            'info': 'Removes the local ffprobe metadata cache completely. Media files are never modified, but the next scan across large libraries will need to invoke ffprobe again.',
+            'impact': f'Frees {c_sz} immediately and resets cached entry count to 0.',
+        }
+        c_lines, c_off = render_checkpoint_block(meta, inner_w, checkpoint_btn, show_action_info, indent)
+        return lines + c_lines, len(lines) + c_off
+
+    actions = [
+        ('back',  '..  (Back to Overview)'),
+        ('prune', 'Prune Stale Cache Entries (L2 Safe Checkpoint)'),
+        ('clear', 'Clear Entire ffprobe Cache (L2 Safe Checkpoint)'),
+    ]
+    lines.append(render_junction_line([inner_w - 2], [inner_w - 2], '├', '┤', '─', DARK_GRAY, indent))
+    lines.append(render_full_span_row(f'{BOLD}{WHITE}Cache Maintenance{RESET} {GRAY}(↑/↓: Select · Enter: Open Checkpoint · Esc: Back){RESET}', inner_w, DARK_GRAY, indent))
+    for idx, (ak, albl) in enumerate(actions):
+        is_sel = (idx == sub_idx)
+        if is_sel:
+            sel_line_idx = len(lines)
+            lines.append(render_full_span_row(f'{CYAN}{BOLD}❯ {albl}{RESET}', inner_w, DARK_GRAY, indent, bg=BG_SEL))
+        else:
+            lines.append(render_full_span_row(f'  {WHITE}{albl}{RESET}', inner_w, DARK_GRAY, indent))
+
+    lines.append(render_junction_line([inner_w - 2], [], '╰', '╯', '─', DARK_GRAY, indent, sig=True, sig_animated=True))
+    return lines, sel_line_idx
+
+
+def build_breadcrumb(focus: Optional[tuple], l2_act: Optional[str]) -> str:
+    """
+    Input:
+      - Parameters:
+          * focus (tuple[str, Any] | None): Active Level 1 focus state
+            (None for Overview, or ('folder'|'file'|'summary'|'cache', obj)).
+          * l2_act (str | None): Active Level 2 checkpoint action key, or None.
+      - External Sources:
+          * Module theme globals CYAN, GRAY, YELLOW, DARK_GRAY, BOLD, RESET.
+
+    Objective:
+      Format the top-bar navigation breadcrumb trail (e.g.,
+      'Overview ❯ Planet.Earth/ ❯ Ep01.mkv ❯ reprobe') highlighting the
+      active drill-down level.
+
+    Output:
+      - Return (str): ANSI-styled breadcrumb string joined by ' ❯ '.
+      - Side Effects: None (pure function).
+
+    Example Output:
+      "\x1b[38;5;245mOverview\x1b[0m \x1b[38;5;238m❯\x1b[0m \x1b[38;5;117m\x1b[1mPlanet.Earth/\x1b[0m"
+    """
+    crumbs = [f'{CYAN if focus is None else GRAY}Overview{RESET}']
+    if focus is not None:
+        ftype, fobj = focus
+        is_l1 = (l2_act is None)
+        if ftype == 'folder':
+            lbl = f'{fobj}/'
+        elif ftype == 'file':
+            lbl = fobj['file']
+        elif ftype == 'summary':
+            lbl = 'Quality Summary'
+        elif ftype == 'cache':
+            lbl = 'Cache & Hygiene'
+        else:
+            lbl = str(ftype)
+        crumbs.append(f'{CYAN if is_l1 else GRAY}{BOLD if is_l1 else ""}{lbl}{RESET}')
+    if l2_act is not None:
+        crumbs.append(f'{YELLOW}{BOLD}{l2_act}{RESET}')
+    return f' {DARK_GRAY}❯{RESET} '.join(crumbs)
+
+
+def run_interactive(telemetry: dict, args) -> None:
+    """
+    Input:
+      - Parameters:
+          * telemetry (dict): Initial scan telemetry bundle from
+            collect_media_telemetry().
+          * args (argparse.Namespace): Parsed CLI options (paths, nqi_audio,
+            find, all).
+      - External Sources:
+          * Interactive TTY stdin/stdout (raw mode + alternate screen buffer).
+          * Signal handlers for SIGINT and SIGTERM.
+          * Live rescans / re-probes / cache actions triggered by user keys.
+
+    Objective:
+      Run the zero-dependency ncrush interactive TUI event loop for NNUVA
+      with progressive L0 -> L1 -> L2 navigation, live '/' filtering, sort
+      cycling, folder fold/expand, surgical single-cell ⬡/⬢ pulse animation,
+      and guaranteed terminal restoration on exit or signal.
+
+    Output:
+      - Return (None): Returns cleanly after restoring termios and exiting
+        the alternate screen buffer.
+      - Side Effects:
+          * Enters raw stdin mode and ANSI alternate screen (\033[?1049h).
+          * Installs temporary SIGINT/SIGTERM handlers, restoring originals in
+            finally.
+          * May re-run ffprobe or prune/clear cache only on explicit user
+            keystroke confirmation.
+
+    Example Output:
+      None
+    """
+    # Step 1: Initialize L0/L1/L2 navigation, folder folding, filter, and sort state
+    files_all = telemetry['files']
+    all_groups = {r['group'] for r in files_all if r.get('group') and r['group'] != '(root)'}
+    collapsed = set(all_groups) if len(files_all) > 25 else set()
+
+    cursor_idx = 0
+    focus = None
+    parent_focus = None
+    sub_idx = 0
+    l2_act = None
+    checkpoint_btn = 1
+    show_action_info = True
+    show_streams = False
+    status_msg = None
+
+    filter_query = ''
+    filter_typing = False
+    quick_filter = None
+    sort_idx = 0
+    scroll_top = 0
+
+    # Step 2: Save termios state and register clean exit + SIGINT/SIGTERM restoration
+    fd = sys.stdin.fileno()
+    old_term = termios.tcgetattr(fd)
+    exited = False
+
+    def _cleanup(*_a):
+        """Input: optional signal args -> Objective: restore termios, show cursor, leave alt screen -> Output: None."""
+        nonlocal exited
+        if exited:
+            return
+        exited = True
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_term)
+        except Exception:
+            # Fail-open during terminal teardown so cursor/alt-screen restore always runs.
+            pass
+        sys.stdout.write('\033[?25h\033[?1049l')
+        sys.stdout.flush()
+
+    prev_sigterm = signal.signal(signal.SIGTERM, lambda s, f: (_cleanup(), sys.exit(0)))
+    prev_sigint = signal.signal(signal.SIGINT, lambda s, f: (_cleanup(), sys.exit(0)))
+
+    # Step 3: Enter alternate screen and run single-flush render -> pulsed key poll -> dispatch loop
+    try:
+        tty.setraw(fd)
+        sys.stdout.write('\033[?1049h\033[?25l')
+        sys.stdout.flush()
+
+        while True:
+            tsize = shutil.get_terminal_size((108, 32))
+            tcols, trows = tsize.columns, tsize.lines
+            layout = compute_nnuva_layout(tcols, extended=bool(args.all))
+            sort_key = SORT_MODES[sort_idx][0]
+            filtered = apply_filter_and_sort(telemetry['files'], filter_query, quick_filter, sort_key)
+
+            entries = []
+            folder_files = []
+            summary_actions = []
+
+            if focus is None:
+                entries = build_overview_entries(filtered, collapsed, interactive=True, sort_key=sort_key)
+                cursor_idx = max(0, min(cursor_idx, max(0, len(entries) - 1)))
+                body, sel_line, entries = render_overview_card(
+                    telemetry, filtered, layout, collapsed, cursor_idx=cursor_idx,
+                    interactive=True, filter_query=filter_query, quick_filter=quick_filter, sort_key=sort_key
+                )
+            elif focus[0] == 'folder':
+                gname = focus[1]
+                gfiles = [r for r in filtered if r.get('group') == gname]
+                agg = build_folder_agg(gname, gfiles)
+                sub_idx = max(0, min(sub_idx, len(gfiles)))
+                body, sel_line, folder_files = render_focused_folder_view(agg, layout, cursor_idx=sub_idx, sort_key=sort_key)
+            elif focus[0] == 'file':
+                sub_idx = max(0, min(sub_idx, 3))
+                body, sel_line = render_focused_file_view(
+                    focus[1], layout, sub_idx=sub_idx, show_streams=show_streams,
+                    l2_act=l2_act, checkpoint_btn=checkpoint_btn,
+                    show_action_info=show_action_info, status_msg=status_msg
+                )
+            elif focus[0] == 'summary':
+                sub_idx = max(0, min(sub_idx, 5))
+                body, sel_line, summary_actions = render_summary_view(telemetry, layout, sub_idx=sub_idx, interactive=True)
+            else:
+                sub_idx = max(0, min(sub_idx, 2))
+                body, sel_line = render_cache_view(
+                    layout, sub_idx=sub_idx, l2_act=l2_act, checkpoint_btn=checkpoint_btn,
+                    show_action_info=show_action_info, status_msg=status_msg
+                )
+
+            if filter_typing:
+                hints = f'{CYAN}Filter: {WHITE}{filter_query}▌{RESET}  {GRAY}(Enter: Done · Esc: Clear){RESET}'
+            elif l2_act is not None:
+                hints = f'{GRAY}←/→: Button · Enter/y/n/i · Esc: Cancel{RESET}'
+            elif focus is None:
+                hints = f'{GRAY}↑/↓ · Enter: Open · Space: Fold · e: All · /: Filter · s: Sort · a: Summary · c: Cache · r: Rescan · q: Quit{RESET}'
+            else:
+                hints = f'{GRAY}↑/↓ · Enter: Select · Esc/b/←: Back · q: Quit{RESET}'
+
+            top_bar = (
+                f'  {BOLD}{CYAN}nnuva{RESET} {GRAY}v{VERSION}{RESET}  {DARK_GRAY}│{RESET}  '
+                f'{build_breadcrumb(focus, l2_act)}  {DARK_GRAY}│{RESET}  {hints}'
+            )
+            footer_bar = (
+                f'  {CYAN}✪✪⬡{RESET}{GRAY} Opt+  {GREEN}✪⬡⬡{RESET}{GRAY} Opt  '
+                f'{YELLOW}⬢⬢⬢{RESET}{GRAY} OK  {ORANGE}⬢⬡⬡{RESET}{GRAY} Sub  {WHITE}{BOLD}✪✪✪{RESET}{GRAY} Bloat  '
+                f'{DARK_GRAY}│{RESET}  {GRAY}Scanned {telemetry["scanned_at"]} · {len(filtered)}/{len(telemetry["files"])} shown{RESET}'
+            )
+
+            avail_h = max(6, trows - 4)
+            if len(body) <= avail_h:
+                scroll_top = 0
+                visible_body = body
+            else:
+                if sel_line < scroll_top + 2:
+                    scroll_top = max(0, sel_line - 2)
+                elif sel_line >= scroll_top + avail_h - 3:
+                    scroll_top = min(len(body) - avail_h, sel_line - avail_h + 4)
+                scroll_top = max(0, min(scroll_top, len(body) - avail_h))
+                visible_body = body[scroll_top:scroll_top + avail_h]
+
+            screen_lines = [truncate_ansi(top_bar, tcols - 1), ''] + visible_body + ['', truncate_ansi(footer_bar, tcols - 1)]
+            frame_buf = ['\033[H']
+            for ln in screen_lines:
+                frame_buf.append(ln + '\033[K\r\n')
+            frame_buf.append('\033[J')
+            sys.stdout.write(''.join(frame_buf))
+            sys.stdout.flush()
+
+            # Step 4: Poll keyboard input while pulsing ⬡/⬢ and dispatch key action
+            marker_pos = find_ncrush_marker(screen_lines)
+            key = read_key_pulsed(timeout=0.5, marker_pos=marker_pos, term_size=tsize)
+            if key is None or key == 'RESIZE':
+                continue
+            if key == 'CTRL_C':
+                break
+
+            if filter_typing:
+                if key == 'ENTER':
+                    filter_typing = False
+                    cursor_idx = 0
+                elif key == 'ESC':
+                    filter_query = ''
+                    filter_typing = False
+                    cursor_idx = 0
+                elif key == 'BACKSPACE':
+                    filter_query = filter_query[:-1]
+                    cursor_idx = 0
+                elif len(key) == 1 and key.isprintable():
+                    filter_query += key
+                    cursor_idx = 0
+                continue
+
+            if key == 'q':
+                break
+
+            if l2_act is not None:
+                if key in ('LEFT', 'h'):
+                    checkpoint_btn = (checkpoint_btn - 1) % 3
+                elif key in ('RIGHT', 'l', 'SPACE'):
+                    checkpoint_btn = (checkpoint_btn + 1) % 3
+                elif key == 'i':
+                    show_action_info = not show_action_info
+                elif key in ('n', 'ESC', 'b', 'BACKSPACE'):
+                    l2_act = None
+                elif key == 'y' or (key == 'ENTER' and checkpoint_btn == 0):
+                    if l2_act == 'reprobe' and focus and focus[0] == 'file':
+                        target_r = focus[1]
+                        fp = Path(target_r['abs_path'])
+                        try:
+                            st_f = fp.stat()
+                            ckey = f'v{CACHE_VERSION}_{fp.absolute()}_{st_f.st_size}_{st_f.st_mtime}'
+                            global_cache.data.pop(ckey, None)
+                        except OSError:
+                            pass
+                        fresh = run_with_spinner(
+                            f'Re-probing {fp.name}',
+                            analyze_file, fp, args.nqi_audio,
+                            clear_screen=True, enabled=True
+                        )
+                        if not fresh.get('skip'):
+                            target_r.update(fresh)
+                            target_r['nqi_num'] = int(fresh['NQI']) if str(fresh.get('NQI', '')).isdigit() else -1
+                            global_cache.save()
+                            status_msg = (True, f'Live ffprobe completed: {target_r.get("VIDEO")} · {target_r.get("BITRATE")} · NQI {target_r.get("NQI")}')
+                        else:
+                            status_msg = (False, 'ffprobe returned no video stream.')
+                    elif l2_act == 'prune':
+                        pruned = run_with_spinner(
+                            'Pruning stale cache entries',
+                            global_cache.prune,
+                            clear_screen=True, enabled=True
+                        )
+                        status_msg = (True, f'Pruned {pruned} stale cache entries.')
+                    elif l2_act == 'clear':
+                        if global_cache.filepath.exists():
+                            try:
+                                global_cache.filepath.unlink()
+                                global_cache.data.clear()
+                                global_cache.is_dirty = False
+                                status_msg = (True, 'Cleared ffprobe_cache.json.')
+                            except Exception as exc:
+                                # Fail-open on unlink failure: report OS error cleanly inside the Cache Hygiene card.
+                                status_msg = (False, f'Failed to clear cache: {exc}')
+                        else:
+                            global_cache.data.clear()
+                            status_msg = (True, 'Cache was already empty.')
+                    l2_act = None
+                elif key == 'ENTER' and checkpoint_btn == 1:
+                    l2_act = None
+                elif key == 'ENTER' and checkpoint_btn == 2:
+                    show_action_info = not show_action_info
+                continue
+
+            if focus is None:
+                if key in ('UP', 'k'):
+                    cursor_idx = max(0, cursor_idx - 1)
+                elif key in ('DOWN', 'j'):
+                    cursor_idx = min(max(0, len(entries) - 1), cursor_idx + 1)
+                elif key == 'PGUP':
+                    cursor_idx = max(0, cursor_idx - 10)
+                elif key == 'PGDN':
+                    cursor_idx = min(max(0, len(entries) - 1), cursor_idx + 10)
+                elif key == '/':
+                    filter_typing = True
+                elif key == 's':
+                    sort_idx = (sort_idx + 1) % len(SORT_MODES)
+                    cursor_idx = 0
+                elif key == 'e':
+                    cur_groups = {r['group'] for r in filtered if r.get('group') and r['group'] != '(root)'}
+                    if collapsed:
+                        collapsed.clear()
+                    else:
+                        collapsed.update(cur_groups)
+                    cursor_idx = 0
+                elif key == 'a':
+                    focus = ('summary', None)
+                    sub_idx = 0
+                elif key == 'c':
+                    focus = ('cache', None)
+                    sub_idx = 0
+                    status_msg = None
+                elif key == 'r':
+                    telemetry = run_with_spinner(
+                        'Rescanning media library',
+                        collect_media_telemetry, args.paths, args.nqi_audio, args.find,
+                        clear_screen=True, progress=True, enabled=True
+                    )
+                    global_cache.save()
+                    cursor_idx = 0
+                elif key in ('ESC', 'BACKSPACE') and (filter_query or quick_filter):
+                    filter_query = ''
+                    quick_filter = None
+                    cursor_idx = 0
+                elif key in ('SPACE', 'RIGHT', 'LEFT') and entries:
+                    et, eo, _ = entries[cursor_idx]
+                    if et == 'folder':
+                        if key == 'LEFT':
+                            collapsed.add(eo['name'])
+                        elif key == 'RIGHT':
+                            collapsed.discard(eo['name'])
+                        else:
+                            if eo['name'] in collapsed:
+                                collapsed.remove(eo['name'])
+                            else:
+                                collapsed.add(eo['name'])
+                elif key == 'ENTER' and entries:
+                    et, eo, _ = entries[cursor_idx]
+                    status_msg = None
+                    show_streams = False
+                    if et == 'folder':
+                        parent_focus = None
+                        focus = ('folder', eo['name'])
+                        sub_idx = 0
+                    elif et == 'file':
+                        parent_focus = None
+                        focus = ('file', eo)
+                        sub_idx = 0
+                    elif et == 'summary_bar':
+                        focus = ('summary', None)
+                        sub_idx = 0
+                    elif et == 'cache_bar':
+                        focus = ('cache', None)
+                        sub_idx = 0
+
+            elif focus[0] == 'folder':
+                if key in ('UP', 'k'):
+                    sub_idx = max(0, sub_idx - 1)
+                elif key in ('DOWN', 'j'):
+                    sub_idx = min(len(folder_files), sub_idx + 1)
+                elif key == 'PGUP':
+                    sub_idx = max(0, sub_idx - 10)
+                elif key == 'PGDN':
+                    sub_idx = min(len(folder_files), sub_idx + 10)
+                elif key == 's':
+                    sort_idx = (sort_idx + 1) % len(SORT_MODES)
+                elif key in ('ESC', 'b', 'BACKSPACE', 'LEFT'):
+                    focus = None
+                elif key == 'ENTER':
+                    if sub_idx == 0:
+                        focus = None
+                    elif 1 <= sub_idx <= len(folder_files):
+                        parent_focus = focus
+                        focus = ('file', folder_files[sub_idx - 1])
+                        sub_idx = 0
+                        show_streams = False
+                        status_msg = None
+
+            elif focus[0] == 'file':
+                if key in ('UP', 'k'):
+                    sub_idx = max(0, sub_idx - 1)
+                elif key in ('DOWN', 'j'):
+                    sub_idx = min(3, sub_idx + 1)
+                elif key in ('ESC', 'b', 'BACKSPACE', 'LEFT'):
+                    focus = parent_focus
+                    parent_focus = None
+                    sub_idx = 0
+                elif key == 'ENTER':
+                    if sub_idx == 0:
+                        focus = parent_focus
+                        parent_focus = None
+                        sub_idx = 0
+                    elif sub_idx == 1:
+                        show_streams = not show_streams
+                    elif sub_idx == 2:
+                        l2_act = 'reprobe'
+                        checkpoint_btn = 1
+                        show_action_info = True
+                    elif sub_idx == 3:
+                        status_msg = (True, f'Path: {focus[1].get("abs_path")}')
+
+            elif focus[0] == 'summary':
+                if key in ('UP', 'k'):
+                    sub_idx = max(0, sub_idx - 1)
+                elif key in ('DOWN', 'j'):
+                    sub_idx = min(len(summary_actions) - 1, sub_idx + 1)
+                elif key in ('ESC', 'b', 'BACKSPACE', 'LEFT'):
+                    focus = None
+                elif key == 'ENTER':
+                    ak = summary_actions[sub_idx][0]
+                    if ak == 'back':
+                        focus = None
+                    elif ak == 'clear':
+                        quick_filter = None
+                        filter_query = ''
+                        focus = None
+                        cursor_idx = 0
+                    else:
+                        quick_filter = ak
+                        focus = None
+                        cursor_idx = 0
+
+            elif focus[0] == 'cache':
+                if key in ('UP', 'k'):
+                    sub_idx = max(0, sub_idx - 1)
+                elif key in ('DOWN', 'j'):
+                    sub_idx = min(2, sub_idx + 1)
+                elif key in ('ESC', 'b', 'BACKSPACE', 'LEFT'):
+                    focus = None
+                elif key == 'ENTER':
+                    if sub_idx == 0:
+                        focus = None
+                    elif sub_idx == 1:
+                        l2_act = 'prune'
+                        checkpoint_btn = 1
+                        show_action_info = True
+                    elif sub_idx == 2:
+                        l2_act = 'clear'
+                        checkpoint_btn = 1
+                        show_action_info = True
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
+        _cleanup()
+
+
+# ==============================================================================
 # MAIN ENTRY
 # ==============================================================================
 
@@ -1751,23 +4597,23 @@ def main() -> None:
       - Parameters: None.
       - External Sources:
           * sys.argv CLI flags and positional paths (parsed via argparse).
+          * Terminal background theme probe via apply_ncrush_theme().
           * PATH lookup for 'ffprobe' via shutil.which().
           * Filesystem traversal over positional paths or current directory.
-          * Environment variable COLUMNS and terminal width via
-            os.get_terminal_size().
-          * Interactive TTY prompt via sys.stdin when auto-summary offers
-            the full table.
+          * Terminal dimensions via shutil.get_terminal_size() and TTY status
+            via sys.stdout.isatty().
           * Local ~/.nnuva/homebase.json and ~/.nnuva/ffprobe_cache.json via
             global_homebase and global_cache.
 
     Objective:
-      Orchestrate the NNUVA CLI lifecycle: parse arguments, dispatch
-      administrative flags (--uninstall, --clear-cache, --info, --install,
-      --prune), configure standalone vs. persistent caching, verify ffprobe,
-      discover supported video files, apply optional exact/fuzzy --find
-      filtering or --paths emission, probe files concurrently via
-      ThreadPoolExecutor, flush or prune the cache, and render either the
-      compact summary or the ANSI tree/flat table.
+      Orchestrate the NNUVA v6.2.0 ncrush CLI/TUI lifecycle: parse arguments,
+      apply auto light/dark theme detection (skipping pure machine modes
+      --json and -p), dispatch administrative actions (--uninstall,
+      --clear-cache, --info, --install, standalone --prune), discover and
+      probe video files with live Braille progress spinner on TTYs, persist
+      or prune the ffprobe cache, and dispatch cleanly to --json, -s/--summary
+      rounded-box histogram card, -l/--list (or piped) rounded-box table, or
+      interactive L0 -> L1 -> L2 ncrush TUI.
 
     Output:
       - Return (None): Exits cleanly or terminates via sys.exit() with status
@@ -1776,249 +4622,144 @@ def main() -> None:
           * Spawns ffprobe worker threads (up to MAX_THREADS).
           * Reads/writes ~/.nnuva/ffprobe_cache.json when caching or pruning
             is active.
-          * Writes progress, summary, table, or absolute paths to stdout.
+          * Renders interactive TUI, static rounded-box cards, JSON, or paths
+            to stdout.
 
     Example Output:
       # Invoking `nnuva --version` prints:
-      # NNUVA v6.1.0
+      # NNUVA v6.2.0
     """
-    # Step 1: Parse CLI flags and dispatch immediate management actions
-    parser = argparse.ArgumentParser(description=f'NNUVA v{VERSION} — video file analyzer')
-    parser.add_argument('paths', nargs='*', default=[])
-    parser.add_argument('-R', '--recursive', action='store_true')
-    parser.add_argument('-a', '--all', action='store_true')
+    # Step 1: Parse CLI flags and apply optional CJK/theme settings
+    parser = argparse.ArgumentParser(description=f'NNUVA v{VERSION} — video file analyzer (ncrush v1.3.0 TUI/CLI)')
+    parser.add_argument('paths', nargs='*', default=[], help='Video files, directories, or glob patterns')
+    parser.add_argument('-R', '--recursive', action='store_true', help='Recurse directories (enabled by default)')
+    parser.add_argument('-a', '--all', action='store_true', help='Show extended technical columns (Bitrate & Audio) on wide terminals')
     parser.add_argument('-v', '--version', action='version', version=f'NNUVA v{VERSION}')
-    parser.add_argument('-l', '--list', action='store_true', help='Output a flat, sorted table without tree rendering')
-    parser.add_argument('--full', action='store_true', help='Force full table output instead of summary (auto-shown for >50 results)')
-    parser.add_argument('-s', '--summary', action='store_true', help='Force summary view regardless of result count')
-    parser.add_argument('-f', '--find', metavar='QUERY', help='Filter to files whose path contains QUERY (case-insensitive)')
+    parser.add_argument('-l', '--list', action='store_true', help='Print non-interactive ncrush rounded-box list and exit (auto-enabled when piped)')
+    parser.add_argument('--expand', '--full', dest='expand', action='store_true', help='Expand all folders in -l/--list output')
+    parser.add_argument('-s', '--summary', action='store_true', help='Print non-interactive ncrush Quality Summary & NQI histogram card and exit')
+    parser.add_argument('--json', action='store_true', help='Output structured JSON without ANSI escape codes')
+    parser.add_argument('-f', '--find', metavar='QUERY', help='Filter to files whose path contains QUERY (exact + fuzzy fallback)')
     parser.add_argument('-p', '--paths', action='store_true', dest='emit_paths', help='Output matching absolute file paths, one per line (skips analysis)')
     parser.add_argument('--nqi-audio', action='store_true', help='Include lossless audio bonus in NQI')
-    parser.add_argument('-i', '--info', action='store_true', help='Show cache stats and install details')
+    parser.add_argument('-i', '--info', action='store_true', help='Show system info and cache stats')
     parser.add_argument('--prune', action='store_true', help='Remove stale cache entries for deleted or moved files')
     parser.add_argument('--cache', action='store_true', help='Force persistent disk caching in standalone mode')
     parser.add_argument('--no-cache', action='store_true', help='Disable disk caching (in-memory run)')
+    parser.add_argument('--wide-ambiguous', action='store_true', help='CJK ambiguous double-width terminal compatibility')
+    parser.add_argument('--theme', choices=('dark', 'light'), default=None, help='Override auto-detected terminal theme')
     parser.add_argument('--install', action='store_true', help='Install NNUVA globally')
     parser.add_argument('--clear-cache', action='store_true', help='Clear local database cache')
     parser.add_argument('--uninstall', action='store_true', help='Remove NNUVA entirely')
     args = parser.parse_args()
 
-    if args.uninstall: sys.exit(0 if perform_uninstallation() else 1)
+    if args.wide_ambiguous:
+        set_wide_ambiguous(True)
+
+    if not args.json and not args.emit_paths:
+        apply_ncrush_theme(args.theme)
+
+    # Step 2: Dispatch immediate administrative flags (--uninstall, --clear-cache, --info, --install)
+    if args.uninstall:
+        sys.exit(0 if perform_uninstallation() else 1)
     if args.clear_cache:
-        if (p := global_cache.filepath).exists(): p.unlink(); print(f'{Color.GREEN}✓ Cache cleared.{Color.RESET}')
-        else: print(f'{Color.GRAY}Cache already empty.{Color.RESET}')
+        if (p := global_cache.filepath).exists():
+            p.unlink()
+            print(f'{GREEN}✓ Cache cleared.{RESET}')
+        else:
+            print(f'{GRAY}Cache already empty.{RESET}')
         sys.exit(0)
-    if args.info: 
+    if args.info:
         global_homebase.display_info(global_cache.filepath, os.path.abspath(__file__), len(global_cache.data))
         sys.exit(0)
-    if args.install: perform_installation(force=True); sys.exit(0)
+    if args.install:
+        perform_installation(force=True)
+        sys.exit(0)
 
-    # Step 2: Configure persistent vs. in-memory cache mode and handle standalone --prune
+    # Step 3: Configure persistent vs. in-memory cache mode and handle standalone --prune
     is_installed = is_installed_environment()
     global_cache.enabled = (is_installed or args.cache) and not args.no_cache
 
     if args.prune and not args.paths:
         count = global_cache.prune()
         if count > 0:
-            print(f"{Color.GREEN}✓ Pruned {count} stale entries from cache.{Color.RESET}")
+            print(f'{GREEN}✓ Pruned {count} stale entries from cache.{RESET}')
         else:
-            print(f"{Color.GRAY}Cache is completely clean (0 stale entries).{Color.RESET}")
+            print(f'{GRAY}Cache is completely clean (0 stale entries).{RESET}')
         sys.exit(0)
 
     smart_install_prompt()
-    if not shutil.which('ffprobe'): sys.exit("Error: ffprobe missing")
+    if not shutil.which('ffprobe'):
+        sys.exit('Error: ffprobe missing')
 
-    # Step 3: Discover candidate video files across target paths or current directory
-    if not args.paths:
-        try:
-            args.paths = [f.name for f in Path('.').iterdir() if not f.name.startswith('.')]
-        except Exception:
-            # Fail-open on unreadable current directory: leave args.paths empty so the normal empty-results exit message fires.
-            pass
-
-    files = []
-    
-    try:
-        if not args.emit_paths:
-            sys.stdout.write(f'{Color.CYAN}Discovering files...{Color.RESET}')
-            sys.stdout.flush()
-        
-        for p_str in args.paths:
-            p = Path(p_str)
-            if '*' in p_str or '?' in p_str or not p.exists():
-                for f in Path('.').glob(p_str):
-                    if is_valid_media(f): files.append(f)
-                    elif f.is_dir() and is_valid_dir(f):
-                        for sub in f.iterdir():
-                            if is_valid_media(sub): files.append(sub)
-                continue
-                
-            if p.is_file() and is_valid_media(p): files.append(p)
-            elif p.is_dir() and is_valid_dir(p):
-                for root, dirs, files_in_root in os.walk(p):
-                    dirs[:] = [d for d in dirs if is_valid_dir(Path(root) / d)]
-                    files.extend(Path(root) / fname for fname in files_in_root if is_valid_media(Path(root) / fname))
-                    
-        if not args.emit_paths:
-            sys.stdout.write('\r\033[K')
-            sys.stdout.flush()
-        
-    except KeyboardInterrupt:
-        sys.stdout.write('\r\033[K\n')
-        sys.exit(f'{Color.RED}Aborted during file discovery.{Color.RESET}')
-
-    unique_files = list(set(files))
-    if not unique_files: sys.exit(f'{Color.YELLOW}No supported video files found.{Color.RESET}')
-
-    # Step 4: Apply optional --find exact/fuzzy filter and handle --paths short-circuit
-    if args.find:
-        tokens = args.find.lower().split()
-        exact = [f for f in unique_files if all(t in str(f).lower() for t in tokens)]
-        
-        if exact:
-            unique_files = exact
-        else:
-            # Fuzzy fallback: each token must be substring OR within 1 edit of some windowed substring of a path word
-            fuzzy = []
-            for f in unique_files:
-                path_lower = str(f).lower()
-                words = [w for w in re.split(r'[\s/_.\-\[\]\(\)]+', path_lower) if w]
-                if all(t in path_lower or _fuzzy_token_match(t, words) for t in tokens):
-                    fuzzy.append(f)
-            if fuzzy:
-                print(f'{Color.GRAY}(no exact matches; showing fuzzy results for "{args.find}"){Color.RESET}', file=sys.stderr)
-            unique_files = fuzzy
-        
-        if not unique_files: sys.exit(f'{Color.YELLOW}No files match: {args.find}{Color.RESET}')
-
+    # Step 4: Fast-path -p/--paths emission without probing ffprobe
     if args.emit_paths:
-        for f in sorted(unique_files, key=lambda p: str(p).lower()):
+        try:
+            unique_files, _, _, fuzzy_used = discover_media_files(args.paths, args.find)
+        except KeyboardInterrupt:
+            sys.exit(f'{RED}Aborted during file discovery.{RESET}')
+        if not unique_files:
+            sys.exit(f'{YELLOW}No files match: {args.find}{RESET}' if args.find else f'{YELLOW}No supported video files found.{RESET}')
+        if fuzzy_used:
+            print(f'{GRAY}(no exact matches; showing fuzzy results for "{args.find}"){RESET}', file=sys.stderr)
+        for f in unique_files:
             print(f.absolute())
         sys.exit(0)
 
-    # Step 5: Probe discovered video files concurrently and persist/prune cache
-    results = []
-    executor = ThreadPoolExecutor(max_workers=MAX_THREADS)
+    # Step 5: Discover and probe media concurrently with live ncrush Braille spinner on TTYs
+    use_spinner = (not args.json) and sys.stdout.isatty()
     try:
-        for i, fut in enumerate(as_completed([executor.submit(analyze_file, f, args.nqi_audio) for f in unique_files]), 1):
-            if not (res := fut.result()).get('skip'): results.append(res)
-            pct = i / len(unique_files)
-            sys.stdout.write(f'\r{Color.CYAN}{Color.BOLD}⬢ NNUVA{Color.RESET} Scanning {i}/{len(unique_files)} ... {Color.BOLD}{int(pct * 100)}%{Color.RESET} ')
-            sys.stdout.flush()
+        telemetry = run_with_spinner(
+            'Scanning media library',
+            collect_media_telemetry, args.paths, args.nqi_audio, args.find,
+            progress=True, enabled=use_spinner,
+        )
     except KeyboardInterrupt:
-        sys.stdout.write('\r\033[K\n')
-        executor.shutdown(wait=False, cancel_futures=True)
-        sys.exit(f'{Color.RED}Aborted.{Color.RESET}')
+        sys.exit(f'\n{RED}Aborted.{RESET}')
     finally:
-        sys.stdout.write('\r\033[K')
-        sys.stdout.flush()
-        executor.shutdown(wait=False)
         if args.prune:
             pruned = global_cache.prune()
-            if pruned > 0:
-                print(f"{Color.GREEN}✓ Pruned {pruned} stale cache entries.{Color.RESET}")
+            if pruned > 0 and not args.json:
+                print(f'{GREEN}✓ Pruned {pruned} stale cache entries.{RESET}', file=sys.stderr if not sys.stdout.isatty() else sys.stdout)
         else:
             global_cache.save()
 
-    # Step 6: Group results by top-level directory and render summary when threshold/flag applies
-    grouped = defaultdict(list)
-    top_sizes = defaultdict(int)
-    
-    for r in results:
-        parts = Path(r['dir']).parts if r['dir'] != 'CURRENT DIRECTORY' else []
-        td = parts[0] if parts else 'CURRENT DIRECTORY'
-        sp = str(Path(*parts[1:])) if len(parts) > 1 else ''
-        r['top_dir'], r['sub_path'] = td, sp
-        grouped[td].append(r)
-        top_sizes[td] += r['size_bytes']
+    if telemetry.get('fuzzy_used') and not args.json:
+        print(f'{GRAY}(no exact matches; showing fuzzy results for "{args.find}"){RESET}', file=sys.stderr)
 
-    top_dirs = sorted(grouped.keys(), key=lambda x: (0 if x == 'CURRENT DIRECTORY' else 1, x.lower()))
-    
-    # --- AUTO-SUMMARY: >50 results triggers summary view; --full forces full, -s/--summary forces summary ---
-    SUMMARY_THRESHOLD = 50
-    show_summary = args.summary or (len(results) > SUMMARY_THRESHOLD and not args.full)
-    if show_summary:
-        render_summary(results, top_sizes, find_query=args.find)
-        if sys.stdin.isatty() and sys.stdout.isatty() and not args.summary:
-            try:
-                resp = input(f'\n {Color.BOLD}Show full table now? [Y/n]:{Color.RESET} ').strip().lower()
-                if resp in ('n', 'no'):
-                    return
-                print()
-            except (KeyboardInterrupt, EOFError):
-                print()
-                return
-        else:
-            return
-    
-    # Step 7: Compute dynamic column widths and render flat or N-tier tree table with footer
-    cols = ['SIZE', 'DUR', 'RES', 'NQI', 'VIDEO', 'BITRATE', 'FPS', 'DEPTH', 'AUDIO', 'LANG', 'SUBS', 'HDR'] if args.all else ['SIZE', 'DUR', 'RES', 'NQI', 'VIDEO', 'AUDIO', 'SUBS', 'HDR']
+    # Step 6: Handle --json, empty results, -s/--summary, -l/--list (or piped), and interactive TUI
+    if args.json:
+        print(json.dumps({
+            'version': VERSION,
+            'root': telemetry['root_label'],
+            'stats': compute_stats(telemetry['files']),
+            'files': telemetry['files'],
+        }, indent=2))
+        return
 
-    try:
-        tw = os.get_terminal_size().columns - 1
-    except OSError:
-        tw = int(os.environ.get('COLUMNS', 120)) - 1
+    if not telemetry['files']:
+        sys.exit(f'{YELLOW}No files match: {args.find}{RESET}' if args.find else f'{YELLOW}No supported video files found.{RESET}')
 
-    cw = {c: max([get_display_width(c), get_display_width(EXPLANATIONS[c])] + [get_display_width(str(r.get(c, ''))) for r in results] + ([get_display_width(format_size(sz)) for sz in top_sizes.values()] if c == 'SIZE' else [0])) for c in cols}
-    fw  = max(20, tw - sum(cw.values()) - (len(cols) * 3))
-    sep, div = f'{Color.GRAY}{"-" * tw}{Color.RESET}', f' {Color.GRAY}|{Color.RESET} '
+    if args.summary:
+        tcols = shutil.get_terminal_size((108, 32)).columns
+        layout = compute_nnuva_layout(tcols, extended=bool(args.all))
+        lines, _, _ = render_summary_view(telemetry, layout, interactive=False, indent='  ')
+        print('\n' + '\n'.join(lines) + '\n')
+        return
 
-    print(f'{sep}\n{Color.BOLD}{align_string("FILE", fw)}{Color.RESET}' + ''.join(f'{div}{Color.BOLD}{align_string(c, cw[c], "right" if c in ("SIZE", "DUR") else "center")}{Color.RESET}' for c in cols) + f'\n{sep}')
+    if args.list or not sys.stdout.isatty():
+        tcols = shutil.get_terminal_size((108, 32)).columns
+        layout = compute_nnuva_layout(tcols, extended=bool(args.all))
+        all_groups = {r['group'] for r in telemetry['files'] if r.get('group') and r['group'] != '(root)'}
+        collapsed = set() if (args.expand or len(telemetry['files']) <= 20) else all_groups
+        lines, _, _ = render_overview_card(
+            telemetry, telemetry['files'], layout, collapsed, interactive=False, indent='  '
+        )
+        print('\n' + '\n'.join(lines) + '\n')
+        return
 
-    if args.list:
-        flat_results = sorted(results, key=lambda x: x['file'].lower())
-        for r in flat_results:
-            flat_name = f"{r['dir']}/{r['file']}" if r['dir'] != 'CURRENT DIRECTORY' else r['file']
-            if get_display_width(flat_name) > fw:
-                truncated_name = truncate(flat_name, fw)
-                name_styled = align_string(f'{Color.WHITE}{Color.BOLD}{truncated_name}{Color.RESET}', fw)
-            else:
-                if r['dir'] != 'CURRENT DIRECTORY':
-                    name_styled = align_string(f'{Color.GRAY}{r["dir"]}/{Color.RESET}{Color.WHITE}{Color.BOLD}{r["file"]}{Color.RESET}', fw)
-                else:
-                    name_styled = align_string(f'{Color.WHITE}{Color.BOLD}{r["file"]}{Color.RESET}', fw)
-            
-            print(name_styled + render_columns(r, cw, cols, div))
-    else:
-        for idx, item in enumerate(build_and_yield_tree(grouped, top_dirs)):
-            if item['type'] == 'top_dir':
-                if idx > 0: print((' ' * fw) + ''.join(f'{div}{" " * cw[c]}' for c in cols))
-                print(style_folder_line(item['name'], fw, '') + render_columns({'is_dir_size': format_size(item['size'])}, cw, cols, div))
-            
-            elif item['type'] == 'sub_dir':
-                print(style_folder_line(item['name'], fw, prefix=item['prefix']) + render_columns({'is_dir_size': format_size(item['size'])}, cw, cols, div))
-            
-            elif item['type'] == 'file':
-                pref = item['prefix']
-                display_str = f"{pref}{item['name']}"
-                if get_display_width(display_str) > fw:
-                    truncated_name = truncate(display_str, fw)[len(pref):]
-                    name_styled = align_string(f'{Color.GRAY}{pref}{Color.RESET}{truncated_name}', fw)
-                else:
-                    name_styled = align_string(f'{Color.GRAY}{pref}{Color.RESET}{item["name"]}', fw)
-                
-                print(name_styled + render_columns(item['data'], cw, cols, div))
+    run_interactive(telemetry, args)
 
-    # Bottom recap: blank FILE slot is repurposed for session cache-add notification (truncated if too long)
-    added = global_cache.additions_this_session
-    if global_cache.enabled and added > 0:
-        notice_text = f'⬢ {added} new entr{"y" if added == 1 else "ies"} cached'
-    elif not global_cache.enabled:
-        notice_text = '⬢ In-memory run'
-    else:
-        notice_text = ''
-
-    if notice_text:
-        if get_display_width(notice_text) > fw:
-            notice_text = truncate(notice_text, fw)
-        notice_slot = align_string(f'{Color.GRAY}{notice_text}{Color.RESET}', fw)
-    else:
-        notice_slot = align_string(" ", fw)
-    
-    print(f'{sep}\n{notice_slot}' + ''.join(f'{div}{Color.GRAY}{align_string(EXPLANATIONS[c], cw[c], "right" if c in ("SIZE", "DUR") else "center")}{Color.RESET}' for c in cols) + f'\n{sep}')
-
-    if not global_cache.enabled and sys.stdout.isatty():
-        print(f"\n{Color.GRAY}💡 Tip: Enable persistent caching & reports via: {Color.CYAN}curl -fsSL https://raw.githubusercontent.com/hu5h55/nnuva/main/install.sh | bash{Color.RESET}")
 
 if __name__ == '__main__':
     main()

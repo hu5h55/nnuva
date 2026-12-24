@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [6.3.1] - 2026-12-25
+
+### Changed
+- **Dynamic Full-Width Layout**: Removed hardcoded `114`/`148` outer width caps in `compute_nnuva_layout()` (`max_outer=None`) so `nnuva` scales dynamically across full terminal width.
+
+---
+
 ## [6.3.0] - 2026-12-25
 
 ### Added & Hardened

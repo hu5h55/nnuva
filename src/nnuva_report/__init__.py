@@ -22,9 +22,10 @@ Security & Trust Boundaries:
 """
 
 APP_NAME = "nnuva-report"
-VERSION = "6.3.0"
+VERSION = "6.3.1"
 
 CHANGELOG_LINES = [
+    "v6.3.1 (2026-12-25) - UI/UX: Removed hardcoded 114/148 outer width caps in compute_nnuva_layout() (max_outer=None) so nnuva adapts dynamically across full terminal width.",
     "v6.3.0 (2026-12-25) - SECURITY: Added -z/--zero-trust read-only no-cache verification mode blocking mutating flags and symlink escapes outside requested roots, plus explicit installer subprocess timeouts (nclear-check -z PASS).",
     "v6.2.4 (2026-12-21) - PERF/FIX: Fast iterative os.scandir() discovery with live directory progress & instant Ctrl+C cancellation; lazy ffprobe cache loading inside spinner; atomic compact-JSON CacheManager.save() via temp file + os.replace().",
     "v6.2.3 (2026-12-20) - UI/UX: Adopted ncrush v1.5.0 root symmetric bottom border (╰─⠋───⬡─╯) pairing persistent border-toned bottom-left Braille heartbeat with bottom-right ⬡/⬢ signature.",

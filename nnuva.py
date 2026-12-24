@@ -115,7 +115,7 @@ from typing import Optional, Dict, Any, Generator
 # ==============================================================================
 # CONFIGURATION & NCRUSH v1.3.0 ENGINE
 # ==============================================================================
-VERSION = "6.3.0"
+VERSION = "6.3.1"
 CACHE_VERSION = 4
 
 SUPPORTED_EXTS = {'.mkv', '.mp4', '.avi', '.ts', '.mov', '.webm', '.flv', '.m4v'}
@@ -2844,7 +2844,7 @@ SORT_MODES = [
 def compute_nnuva_layout(
     term_cols: int,
     extended: bool = False,
-    max_outer: int = 114,
+    max_outer: int = None,
     min_outer: int = 84,
     indent_w: int = 2,
 ) -> dict:
@@ -2853,16 +2853,18 @@ def compute_nnuva_layout(
       - Parameters:
           * term_cols (int): Live terminal width in columns.
           * extended (bool): When True (-a/--all in wide list mode), include
-            BITRATE and AUDIO columns and widen max_outer up to 148.
-          * max_outer (int): Maximum box outer width in standard mode (114).
+            BITRATE and AUDIO columns.
+          * max_outer (int | None): Optional maximum outer width (None = dynamic
+            full terminal width with zero upper cap).
           * min_outer (int): Minimum box outer width floor (84).
           * indent_w (int): Left/right margin indent width (default 2).
       - External Sources: None (pure geometry calculation).
 
     Objective:
-      Derive exact column widths and total interior box width (inner_w) from
-      term_cols so every horizontal divider, junction line, grid row, and
-      full-span banner shares an identical outer width at every terminal size.
+      Derive exact column widths and total interior box width (inner_w)
+      dynamically from full term_cols so every horizontal divider, junction
+      line, grid row, and full-span banner shares an identical outer width at
+      every terminal size.
 
     Output:
       - Return (dict): Layout specification with keys 'headers' (list[str]),
@@ -2878,7 +2880,6 @@ def compute_nnuva_layout(
       }
     """
     if extended and term_cols >= 120:
-        eff_max = max(max_outer, 148)
         col_specs = [
             ('FILE / FOLDER', 'left',  None, 20, 1.0),
             ('SIZE',          'right', 7,    7,  0.0),
@@ -2891,7 +2892,6 @@ def compute_nnuva_layout(
             ('NQI',           'left',  14,   14, 0.0),
         ]
     else:
-        eff_max = max_outer
         col_specs = [
             ('FILE / FOLDER', 'left',  None, 22, 1.0),
             ('SIZE',          'right', 7,    7,  0.0),
@@ -2902,7 +2902,8 @@ def compute_nnuva_layout(
             ('NQI',           'left',  14,   14, 0.0),
         ]
     n = len(col_specs)
-    target_outer = max(min_outer, min(eff_max, term_cols - indent_w * 2))
+    dyn_outer = term_cols - indent_w * 2
+    target_outer = max(min_outer, min(max_outer, dyn_outer) if max_outer is not None else dyn_outer)
     chrome = 2 + 2 * n + max(0, n - 1)
     fixed_total = sum(s[2] for s in col_specs if s[2] is not None)
     flex_w = max(col_specs[0][3], target_outer - chrome - fixed_total)

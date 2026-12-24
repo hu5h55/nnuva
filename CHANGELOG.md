@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [6.3.0] - 2026-12-25
+
+### Added & Hardened
+- **Zero Trust Mode (`-z` / `--zero-trust`)**: Added `filter_zero_trust_paths()` and `-z` execution posture that disables persistent disk cache reads/writes, refuses mutating flags (`--install`, `--uninstall`, `--clear-cache`, `--prune`), skips interactive install prompts, blocks symlink escapes outside requested root directories, and includes `zero_trust` telemetry in `--json` output.
+- **Bounded Subprocess Timeouts**: Added explicit `timeout=120` on `install.sh` subprocess calls to satisfy `nclear-check -z`.
+
+---
+
 ## [6.2.4] - 2026-12-21
 
 ### Fixed & Improved

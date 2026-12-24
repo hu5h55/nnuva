@@ -115,7 +115,7 @@ from typing import Optional, Dict, Any, Generator
 # ==============================================================================
 # CONFIGURATION & NCRUSH v1.3.0 ENGINE
 # ==============================================================================
-VERSION = "6.2.4"
+VERSION = "6.3.0"
 CACHE_VERSION = 4
 
 SUPPORTED_EXTS = {'.mkv', '.mp4', '.avi', '.ts', '.mov', '.webm', '.flv', '.m4v'}
@@ -2205,7 +2205,7 @@ def perform_installation(force=False) -> bool:
     # Step 1: Delegate to adjacent unified suite install.sh when present
     adjacent_installer = Path(__file__).parent / 'install.sh'
     if adjacent_installer.exists():
-        res = subprocess.run(['bash', str(adjacent_installer)])
+        res = subprocess.run(['bash', str(adjacent_installer)], timeout=120)
         return res.returncode == 0
 
     # Step 2: Resolve target paths and display version/permission summary
@@ -2275,7 +2275,7 @@ def perform_uninstallation(force=False) -> None:
     # Step 1: Delegate to adjacent unified suite install.sh --uninstall when present
     adjacent_installer = Path(__file__).parent / 'install.sh'
     if adjacent_installer.exists():
-        subprocess.run(['bash', str(adjacent_installer), '--uninstall'])
+        subprocess.run(['bash', str(adjacent_installer), '--uninstall'], timeout=120)
         return
 
     # Step 2: Discover installed artifacts and confirm deletion unless forced
@@ -4998,6 +4998,43 @@ def run_interactive(telemetry: dict, args) -> None:
 # MAIN ENTRY
 # ==============================================================================
 
+def filter_zero_trust_paths(files: list, raw_roots: list) -> tuple:
+    """
+    Input:
+      - Parameters:
+          * files (list[Path]): Resolved candidate media file paths.
+          * raw_roots (list[str]): User-supplied root directories/files (or [] for cwd).
+      - External Sources: Path.cwd() when raw_roots is empty.
+
+    Objective:
+      Enforce Zero Trust filesystem boundary confinement: verify that every
+      resolved media file resides strictly within one of the requested root
+      directories (blocking symlink traversal escapes outside trusted roots).
+
+    Output:
+      - Return (tuple[list[Path], int]): (allowed_files, blocked_count).
+      - Side Effects: Read-only Path.resolve() checks.
+
+    Example Output:
+      ([Path('/mnt/shin6/video/a.mkv')], 0)
+    """
+    bases = [Path(r).expanduser().resolve() for r in raw_roots] if raw_roots else [Path.cwd().resolve()]
+    allowed = []
+    blocked = 0
+    for f in files:
+        rf = f.resolve()
+        in_scope = False
+        for b in bases:
+            if rf == b or b in rf.parents:
+                in_scope = True
+                break
+        if in_scope:
+            allowed.append(rf)
+        else:
+            blocked += 1
+    return allowed, blocked
+
+
 def main() -> None:
     """
     Input:
@@ -5053,6 +5090,7 @@ def main() -> None:
     parser.add_argument('--prune', action='store_true', help='Remove stale cache entries for deleted or moved files')
     parser.add_argument('--cache', action='store_true', help='Force persistent disk caching in standalone mode')
     parser.add_argument('--no-cache', action='store_true', help='Disable disk caching (in-memory run)')
+    parser.add_argument('-z', '--zero-trust', dest='zero_trust', action='store_true', help='Zero Trust mode: read-only, no cache trust/writes, block symlink escapes outside root')
     parser.add_argument('--wide-ambiguous', action='store_true', help='CJK ambiguous double-width terminal compatibility')
     parser.add_argument('--theme', choices=('dark', 'light'), default=None, help='Override auto-detected terminal theme')
     parser.add_argument('--install', action='store_true', help='Install NNUVA globally')
@@ -5066,7 +5104,9 @@ def main() -> None:
     if not args.json and not args.emit_paths:
         apply_ncrush_theme(args.theme)
 
-    # Step 2: Dispatch immediate administrative flags (--uninstall, --clear-cache, --info, --install)
+    # Step 2: Enforce Zero Trust read-only guard and dispatch administrative flags
+    if args.zero_trust and any((args.uninstall, args.clear_cache, args.install, args.prune)):
+        sys.exit('Error: mutating flags (--install/--uninstall/--clear-cache/--prune) are forbidden under -z/--zero-trust')
     if args.uninstall:
         sys.exit(0 if perform_uninstallation() else 1)
     if args.clear_cache:
@@ -5086,7 +5126,7 @@ def main() -> None:
 
     # Step 3: Configure persistent vs. in-memory cache mode and handle standalone --prune
     is_installed = is_installed_environment()
-    global_cache.enabled = (is_installed or args.cache) and not args.no_cache
+    global_cache.enabled = False if args.zero_trust else ((is_installed or args.cache) and not args.no_cache)
 
     if args.prune and not args.paths:
         count = global_cache.prune()
@@ -5096,7 +5136,8 @@ def main() -> None:
             print(f'{GRAY}Cache is completely clean (0 stale entries).{RESET}')
         sys.exit(0)
 
-    smart_install_prompt()
+    if not args.zero_trust:
+        smart_install_prompt()
     if not shutil.which('ffprobe'):
         sys.exit('Error: ffprobe missing')
 
@@ -5106,6 +5147,8 @@ def main() -> None:
             unique_files, _, _, fuzzy_used = discover_media_files(args.paths, args.find)
         except KeyboardInterrupt:
             sys.exit(f'{RED}Aborted during file discovery.{RESET}')
+        if args.zero_trust:
+            unique_files, _ = filter_zero_trust_paths(unique_files, args.paths)
         if not unique_files:
             sys.exit(f'{YELLOW}No files match: {args.find}{RESET}' if args.find else f'{YELLOW}No supported video files found.{RESET}')
         if fuzzy_used:
@@ -5118,18 +5161,28 @@ def main() -> None:
     use_spinner = (not args.json) and sys.stdout.isatty()
     try:
         telemetry = run_with_spinner(
-            'Scanning media library',
+            'Scanning media library (Zero Trust)' if args.zero_trust else 'Scanning media library',
             collect_media_telemetry, args.paths, args.nqi_audio, args.find,
             progress=True, enabled=use_spinner,
         )
     except KeyboardInterrupt:
         sys.exit(f'\n{RED}Aborted.{RESET}')
 
+    zt_blocked = 0
+    if args.zero_trust and telemetry.get('files'):
+        allowed_set, zt_blocked = filter_zero_trust_paths(
+            [Path(r['path']) for r in telemetry['files'] if r.get('path')],
+            args.paths,
+        )
+        allowed_strs = {str(p) for p in allowed_set}
+        telemetry['files'] = [r for r in telemetry['files'] if str(Path(r['path']).resolve()) in allowed_strs]
+        telemetry['root_label'] = f'{telemetry["root_label"]} [ZERO-TRUST · no-cache · {zt_blocked} blocked]'
+
     if args.prune:
         pruned = global_cache.prune()
         if pruned > 0 and not args.json:
             print(f'{GREEN}✓ Pruned {pruned} stale cache entries.{RESET}', file=sys.stderr if not sys.stdout.isatty() else sys.stdout)
-    elif global_cache.is_dirty:
+    elif global_cache.is_dirty and not args.zero_trust:
         global_cache.save()
 
     if telemetry.get('fuzzy_used') and not args.json:
@@ -5137,12 +5190,20 @@ def main() -> None:
 
     # Step 6: Handle --json, empty results, -s/--summary, -l/--list (or piped), and interactive TUI
     if args.json:
-        print(json.dumps({
+        payload = {
             'version': VERSION,
             'root': telemetry['root_label'],
             'stats': compute_stats(telemetry['files']),
             'files': telemetry['files'],
-        }, indent=2))
+        }
+        if args.zero_trust:
+            payload['zero_trust'] = {
+                'enabled': True,
+                'read_only': True,
+                'cache_disabled': True,
+                'symlink_escapes_blocked': zt_blocked,
+            }
+        print(json.dumps(payload, indent=2))
         return
 
     if not telemetry['files']:

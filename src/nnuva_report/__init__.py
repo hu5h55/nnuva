@@ -22,9 +22,10 @@ Security & Trust Boundaries:
 """
 
 APP_NAME = "nnuva-report"
-VERSION = "6.2.4"
+VERSION = "6.3.0"
 
 CHANGELOG_LINES = [
+    "v6.3.0 (2026-12-25) - SECURITY: Added -z/--zero-trust read-only no-cache verification mode blocking mutating flags and symlink escapes outside requested roots, plus explicit installer subprocess timeouts (nclear-check -z PASS).",
     "v6.2.4 (2026-12-21) - PERF/FIX: Fast iterative os.scandir() discovery with live directory progress & instant Ctrl+C cancellation; lazy ffprobe cache loading inside spinner; atomic compact-JSON CacheManager.save() via temp file + os.replace().",
     "v6.2.3 (2026-12-20) - UI/UX: Adopted ncrush v1.5.0 root symmetric bottom border (╰─⠋───⬡─╯) pairing persistent border-toned bottom-left Braille heartbeat with bottom-right ⬡/⬢ signature.",
     "v6.2.2 (2026-12-20) - UX: Adopted ncrush v1.4.0 Unix/Emacs/less/Vim navigation (viewport-aware v/Ctrl+V/Ctrl+F/PgDn & V/Alt+V/Ctrl+B/PgUp paging, d/Ctrl+D & u/Ctrl+U half-page, g/Home/< & G/End/> top/bottom, Ctrl+N/Ctrl+P line stepping, Ctrl+L Emacs recenter-top-bottom + full redraw, and ? boxed keymap overlay).",
